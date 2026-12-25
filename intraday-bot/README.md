@@ -6,6 +6,18 @@ Python 3.10+, nothing else to install for Upstox. Keep the files in one folder.
 
 Demo prices are made up and have trends built in. A demo profit means nothing.
 
+## Test result: do not trade this with real money
+
+Replayed on real 1-minute NSE prices, January 2022 to October 2026, with slippage and Upstox charges:
+
+- Default setup (5 stocks, Rs 1 lakh reset each day): 3,855 trades, Rs 2,68,925 lost, of which Rs 2,20,132 was charges. Every year lost money.
+- 33 large stocks, 8 versions of the rules (opening range length, stop width, volume, targets, and trading the opposite way): every version lost, even before charges.
+- The AI, tested on days it had not seen, found no profitable set of breakouts.
+
+The software is useful for paper trading and for testing other strategies. This strategy has no edge.
+
+Price data: github.com/nathamlan2020-create/nsedata (not included here).
+
 ## What it does
 
 1. Watches the stocks in `config.json` and marks the 9:15-9:30 high and low.
