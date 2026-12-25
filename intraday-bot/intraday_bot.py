@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Autonomous intraday bot for NSE equities (Zerodha Kite Connect).
+Autonomous intraday bot for NSE equities (Upstox or Zerodha).
 
   python intraday_bot.py demo                 simulated market, no account needed
-  python intraday_bot.py login                daily Kite login
+  python intraday_bot.py login                daily broker login
   python intraday_bot.py fetch --days 60      download 1-minute candles to ./data
   python intraday_bot.py backtest             run the strategy on ./data/*.csv
   python intraday_bot.py paper                real live prices, simulated orders
   python intraday_bot.py live                 REAL orders, REAL money
+  python intraday_bot.py check                test the broker connection, no orders
+  python intraday_bot.py serve                run every weekday, controlled by Telegram
 
 Strategy : opening-range breakout + VWAP + volume confirmation, long and short.
 Exits    : stop-loss resting at the exchange, half booked at target 1, stop to
@@ -58,6 +60,7 @@ def hhmm(s: str) -> dtime:
 class Config:
     symbols: list = field(default_factory=lambda: [
         "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"])
+    broker: str = "upstox"        # upstox or zerodha
     capital: float = 100000        # rupees the bot may use
     # risk
     risk_per_trade_pct: float = 0.5   # % of capital lost if a stop is hit
@@ -89,11 +92,11 @@ class Config:
     entry_timeout_s: float = 8
     stale_data_s: float = 15
     slippage_pct: float = 0.03        # simulated modes only
-    # charges for NSE intraday equity; check your broker's current list
-    brokerage_pct: float = 0.03
+    # Upstox basic plan, NSE intraday. For Zerodha set brokerage_pct to 0.03.
+    brokerage_pct: float = 0.1
     brokerage_cap: float = 20
     stt_sell_pct: float = 0.025
-    exchange_pct: float = 0.00322
+    exchange_pct: float = 0.00307
     sebi_pct: float = 0.0001
     stamp_buy_pct: float = 0.003
     gst_pct: float = 18
@@ -110,6 +113,7 @@ class Config:
 
     def validate(self):
         checks = {
+            "broker must be upstox or zerodha": self.broker in ("upstox", "zerodha"),
             "symbols must not be empty": bool(self.symbols),
             "symbols must be unique": len(set(self.symbols)) == len(self.symbols),
             "capital must be positive": self.capital > 0,
@@ -321,7 +325,7 @@ class PaperBroker:
 
 
 class LiveBroker:
-    """Zerodha Kite. Uses only LIMIT and SL (stop-limit) orders, product MIS."""
+    """Upstox or Zerodha. Uses only LIMIT and SL (stop-limit) orders, intraday product."""
     simulated = False
     FINAL = ("COMPLETE", "REJECTED", "CANCELLED")
 
@@ -501,6 +505,10 @@ class Position:
     exiting: str = ""       # reason, once an exit has begun
     frozen: bool = False    # order state unknown: hands off, human needed
     pnl: float = 0.0        # net, for the parts already closed
+    size: int = 0           # shares originally filled
+
+    def __post_init__(self):
+        self.size = self.size or self.qty
 
     @property
     def sign(self):
@@ -559,7 +567,7 @@ class Engine:
                        quiet=self.quiet)
             elif s["positions"] and self.mode == "live":
                 raise SystemExit("The saved state shows open positions from an earlier day. "
-                                 "Check them in Kite, then delete " + self.state_file.name)
+                                 "Check them in your broker app, then delete " + self.state_file.name)
         if self.broker.simulated:
             return
         for p in list(self.pos.values()):       # stops that filled while we were away
@@ -571,7 +579,7 @@ class Engine:
             if p.frozen:
                 n = held.get(p.symbol, 0) * p.sign
                 if n > 0:
-                    p.qty = n
+                    p.qty = p.size = n
                 elif n == 0:
                     self.pos.pop(p.symbol)
         ours = {p.symbol: p.sign * p.qty for p in self.pos.values()}
@@ -579,7 +587,7 @@ class Engine:
                 for s in self.cfg.symbols if held.get(s, 0) != ours.get(s, 0)]
         if diff:
             raise SystemExit("Positions do not match your broker, so the bot will not start. "
-                             "These may have NO stop-loss. Fix them in Kite first:\n  "
+                             "These may have NO stop-loss. Fix them in your broker app first:\n  "
                              + "\n  ".join(diff))
         for p in self.pos.values():
             p.frozen = False
@@ -592,7 +600,7 @@ class Engine:
             return
         gross = p.sign * (price - p.entry) * qty
         cost = (charges(self.cfg, opposite(p.side), qty, price)
-                + charges(self.cfg, p.side, qty, p.entry))
+                + charges(self.cfg, p.side, p.size, p.entry) * qty / p.size)
         net = gross - cost
         p.qty -= qty
         p.pnl += net
@@ -632,7 +640,7 @@ class Engine:
         p.frozen = True
         self.halt("order state unknown")
         notify(f"URGENT {p.symbol}: order state unknown ({e}). The bot will not touch it. "
-               f"Open Kite and check the position and its orders now.", logging.CRITICAL,
+               f"Open your broker app and check the position and its orders now.", logging.CRITICAL,
                self.quiet)
         self.save()
 
@@ -943,40 +951,97 @@ def cmd_backtest(cfg, args):
         print("Every trade is in backtest_trades.csv")
 
 
-# ───────────────────────────── Kite session ─────────────────────────────
-TOKEN_FILE = HERE / ".kite_token.json"
+# ───────────────────────────── broker session ─────────────────────────────
+TOKEN_FILE = HERE / ".broker_token.json"
+STOP_FILE = HERE / "STOP"
 
 
-def kite_client(need_token=True):
+def session_day() -> str:
+    return str((now_ist() - timedelta(hours=3.5)).date())   # Upstox logins end at 3:30 AM
+
+
+def env(name: str) -> str:
+    v = os.getenv(name, "").strip()
+    if not v:
+        raise SystemExit(f"Set {name} first. See README.md.")
+    return v
+
+
+def logged_in(cfg) -> bool:
+    try:
+        t = json.loads(TOKEN_FILE.read_text())
+        return t["day"] == session_day() and t["broker"] == cfg.broker
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def broker_client(cfg, trading=True):
+    """trading=False needs prices only, so Upstox's one-year read-only token is enough."""
+    readonly = os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip()
+    if cfg.broker == "upstox" and not trading and readonly:
+        from upstox_api import Upstox
+        return Upstox(readonly)
+    if not logged_in(cfg):
+        raise SystemExit("Not logged in today. Run: python intraday_bot.py login")
+    token = json.loads(TOKEN_FILE.read_text())["token"]
+    if cfg.broker == "upstox":
+        from upstox_api import Upstox
+        return Upstox(token, os.getenv("UPSTOX_ALGO_NAME", "").strip())
+    k = kite_app()
+    k.set_access_token(token)
+    return k
+
+
+def kite_app():
     try:
         from kiteconnect import KiteConnect
     except ImportError:
         raise SystemExit("Run first: pip install kiteconnect")
-    key = os.getenv("KITE_API_KEY")
-    if not key:
-        raise SystemExit("Set the KITE_API_KEY environment variable first.")
-    k = KiteConnect(api_key=key, timeout=10)
-    if need_token:
-        t = json.loads(TOKEN_FILE.read_text()) if TOKEN_FILE.exists() else {}
-        if t.get("day") != str(now_ist().date()):
-            raise SystemExit("Not logged in today. Run: python intraday_bot.py login")
-        k.set_access_token(t["token"])
-    return k
+    return KiteConnect(api_key=env("KITE_API_KEY"), timeout=10)
+
+
+def login_link(cfg) -> str:
+    if cfg.broker == "upstox":
+        from upstox_api import login_url
+        return login_url(env("UPSTOX_API_KEY"), env("UPSTOX_REDIRECT_URL"))
+    return kite_app().login_url()
+
+
+def finish_login(cfg, pasted: str):
+    """Takes the address the broker redirected to, and saves today's session."""
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(pasted.strip()).query)
+    if cfg.broker == "upstox":
+        from upstox_api import exchange_code
+        token = exchange_code(q.get("code", [pasted.strip()])[0], env("UPSTOX_API_KEY"),
+                              env("UPSTOX_API_SECRET"), env("UPSTOX_REDIRECT_URL"))
+    else:
+        token = kite_app().generate_session(q.get("request_token", [pasted.strip()])[0],
+                                            api_secret=env("KITE_API_SECRET"))["access_token"]
+    TOKEN_FILE.unlink(missing_ok=True)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"day": session_day(), "broker": cfg.broker, "token": token}, fh)
 
 
 def cmd_login(cfg, args):
-    k = kite_client(False)
-    secret = os.getenv("KITE_API_SECRET")
-    if not secret:
-        raise SystemExit("Set the KITE_API_SECRET environment variable first.")
-    print("1. Open this link and log in:\n  ", k.login_url())
-    raw = input("2. Paste the full address you were sent to: ").strip()
-    q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
-    s = k.generate_session(q.get("request_token", [raw])[0], api_secret=secret)
-    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump({"day": str(now_ist().date()), "token": s["access_token"]}, fh)
+    print("1. Open this link and log in:\n  ", login_link(cfg))
+    finish_login(cfg, input("2. Paste the full address you were sent to: "))
     print("Logged in for today.")
+
+
+def cmd_check(cfg, args):
+    trading = logged_in(cfg)
+    k = broker_client(cfg, trading)
+    ins = instruments(k, cfg.symbols)
+    print("Stocks found:", ", ".join(f"{s} (tick {float(i['tick_size'])})" for s, i in ins.items()))
+    for name, q in k.ltp([f"NSE:{s}" for s in cfg.symbols]).items():
+        print(f"  {name}: {q['last_price']}")
+    if trading:
+        print(f"Orders today: {len(k.orders() or [])} | "
+              f"open positions: {sum(1 for p in k.positions()['net'] if p['quantity'])}")
+        print("Login works. Your static IP is only tested when the first real order is sent.")
+    else:
+        print("Prices work with the read-only token. Log in as well to test account access.")
 
 
 def instruments(k, symbols) -> dict:
@@ -988,13 +1053,13 @@ def instruments(k, symbols) -> dict:
 
 
 def cmd_fetch(cfg, args):
-    k = kite_client()
+    k = broker_client(cfg, trading=False)
     (HERE / "data").mkdir(exist_ok=True)
     end = now_ist()
     for s, ins in instruments(k, cfg.symbols).items():
         rows, start = [], end - timedelta(days=args.days)
         while start < end:
-            stop = min(start + timedelta(days=30), end)
+            stop = min(start + timedelta(days=27), end)
             rows += k.historical_data(ins["instrument_token"], start, stop, "minute")
             start = stop + timedelta(minutes=1)
             time.sleep(0.4)
@@ -1026,10 +1091,33 @@ def backfill(k, ins, eng, now):
         time.sleep(0.4)
 
 
-def cmd_realtime(cfg, args, live: bool):
+def start_feed(cfg, k, tokens, on_ticks):
+    if cfg.broker == "upstox":
+        from upstox_api import PollFeed
+        feed = PollFeed(k, tokens, on_ticks)
+        feed.start()
+        return feed
     from kiteconnect import KiteTicker
-    k = kite_client()
-    stop_file = HERE / "STOP"
+    ws = KiteTicker(k.api_key, k.access_token)
+
+    def on_connect(w, _):
+        w.subscribe(list(tokens))
+        w.set_mode(w.MODE_FULL, list(tokens))
+        log.info("Live prices connected")
+
+    ws.on_connect = on_connect
+    ws.on_ticks = lambda w, ticks: on_ticks(ticks)
+    ws.on_error = lambda w, code, why: log.warning("Price feed: %s %s", code, why)
+    ws.connect(threaded=True)
+    return ws
+
+
+CURRENT: dict = {}      # the running engine, for /status
+
+
+def cmd_realtime(cfg, args, live: bool, confirmed=False):
+    k = broker_client(cfg, trading=live)
+    stop_file = STOP_FILE
     if stop_file.exists():
         raise SystemExit("A STOP file is present. Delete it to trade.")
     lock = HERE / f".running_{'live' if live else 'paper'}"
@@ -1050,7 +1138,7 @@ def cmd_realtime(cfg, args, live: bool):
         print(f"\nLIVE: real orders on {', '.join(cfg.symbols)}\n"
               f"Capital ₹{cfg.capital:,.0f}. New trades stop and positions close near a "
               f"₹{worst:,.0f} loss.\nA gap or a halted stock can lose more than that.")
-        if input("Type LIVE to start: ").strip() != "LIVE":
+        if not confirmed and input("Type LIVE to start: ").strip() != "LIVE":
             raise SystemExit("Cancelled.")
         broker = LiveBroker(k, cfg, {s: float(i["tick_size"]) or 0.05 for s, i in ins.items()})
     else:
@@ -1062,17 +1150,9 @@ def cmd_realtime(cfg, args, live: bool):
 
     q: queue.Queue = queue.Queue()
     tokens = {i["instrument_token"]: s for s, i in ins.items()}
-    ws = KiteTicker(k.api_key, k.access_token)
-
-    def on_connect(w, _):
-        w.subscribe(list(tokens))
-        w.set_mode(w.MODE_FULL, list(tokens))
-        log.info("Live prices connected")
-
-    ws.on_connect = on_connect
-    ws.on_ticks = lambda w, ticks: q.put(ticks)
-    ws.on_error = lambda w, code, why: log.warning("Price feed: %s %s", code, why)
-    ws.connect(threaded=True)
+    ws = start_feed(cfg, k, tokens, q.put)
+    CURRENT["engine"] = eng
+    began = time.monotonic()
 
     volume: dict = {}
     heard = {s: 0.0 for s in cfg.symbols}
@@ -1112,6 +1192,9 @@ def cmd_realtime(cfg, args, live: bool):
                     if s in eng.pos:
                         eng.manage(s, eng.data[s].last_price)
                 eng.step(now)
+                if (not eng.halted and not eng.pos and not any(heard.values())
+                        and now.time() >= dtime(9, 45) and time.monotonic() - began > 600):
+                    eng.halt("no live prices, so the market is probably closed today")
                 if stop_file.exists():
                     eng.halt("STOP file")
                     eng.exit_all("manual stop")
@@ -1141,32 +1224,147 @@ def cmd_realtime(cfg, args, live: bool):
         ws.close()
     except Exception:
         pass
-    left = f" STILL OPEN, CHECK KITE: {', '.join(eng.pos)}" if eng.pos else ""
+    CURRENT.pop("engine", None)
+    left = f" STILL OPEN, CHECK YOUR BROKER APP: {', '.join(eng.pos)}" if eng.pos else ""
     notify(f"[{eng.mode}] Finished ({eng.halted}). Day net ₹{eng.realised:+.0f} "
            f"in {eng.entries} trades.{left}", logging.CRITICAL if left else logging.INFO)
+
+
+# ───────────────────────────── server mode ─────────────────────────────
+class Phone:
+    """Telegram control. Listens only to your own chat; needs no open ports."""
+
+    def __init__(self, cfg, mode):
+        self.cfg, self.mode, self.offset = cfg, mode, 0
+        self.token, self.chat = env("TELEGRAM_TOKEN"), env("TELEGRAM_CHAT_ID")
+
+    def call(self, method, **kw):
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{self.token}/{method}",
+                                    urllib.parse.urlencode(kw).encode(), timeout=40) as r:
+            return json.loads(r.read())["result"]
+
+    def status(self) -> str:
+        eng = CURRENT.get("engine")
+        if not eng:
+            return f"{self.mode}: not trading right now." + (
+                " Stopped: send /start to allow trading." if STOP_FILE.exists() else "")
+        rows = [f"{p.side} {p.qty} {p.symbol} @ {p.entry:.2f}, stop {p.stop:.2f}"
+                for p in list(eng.pos.values())] or ["No open positions"]
+        return "\n".join([f"{self.mode}: day \u20b9{eng.day_pnl():+.0f}, {eng.entries} trades",
+                          *rows] + ([f"No new entries: {eng.halted}"] if eng.halted else []))
+
+    def handle(self, text: str, age: float) -> str:
+        cmd = text.strip().split()[0].lower() if text.strip() else ""
+        if cmd == "/stop":          # honoured however late it arrives
+            STOP_FILE.touch()
+            return "Stopping. Closing any open positions. Send /start to allow trading again."
+        if age > 600:
+            return ""
+        if cmd == "/start":
+            STOP_FILE.unlink(missing_ok=True)
+            return f"Trading allowed ({self.mode})."
+        if cmd == "/status":
+            return self.status()
+        if cmd == "/login":
+            return self.ask_login()
+        if text.strip().startswith("http") and ("code=" in text or "request_token=" in text):
+            try:
+                finish_login(self.cfg, text)
+                return "Logged in for today."
+            except (Exception, SystemExit) as e:
+                return f"Login failed: {e}\nSend /login for a new link."
+        return "Commands: /status /stop /start /login"
+
+    def ask_login(self) -> str:
+        return ("Open this, log in, then copy the full address of the page you land on "
+                "(it may show an error, that is fine) and send it here:\n" + login_link(self.cfg))
+
+    def poll(self, wait=25):
+        for u in self.call("getUpdates", offset=self.offset, timeout=wait,
+                           allowed_updates='["message"]'):
+            self.offset = u["update_id"] + 1
+            m = u.get("message") or {}
+            if str((m.get("chat") or {}).get("id")) != self.chat:
+                continue
+            text = m.get("text") or ""
+            reply = self.handle(text, time.time() - m.get("date", 0))
+            if text.strip().startswith("http"):
+                try:        # do not leave the login code in the chat
+                    self.call("deleteMessage", chat_id=self.chat, message_id=m["message_id"])
+                except Exception:
+                    pass
+            if reply:
+                self.call("sendMessage", chat_id=self.chat, text=reply)
+
+    def run(self):
+        while True:
+            try:
+                self.poll()
+            except Exception as e:      # never log the URL: it holds the token
+                log.warning("Telegram unavailable (%s)", type(e).__name__)
+                time.sleep(5)
+
+
+def cmd_serve(cfg, args):
+    mode = os.getenv("BOT_MODE", "paper").strip()
+    if mode not in ("paper", "live"):
+        raise SystemExit("BOT_MODE must be paper or live.")
+    phone = Phone(cfg, mode)
+    threading.Thread(target=phone.run, daemon=True).start()
+    notify(f"Server started in {mode} mode.")
+    needs_login = mode == "live" or cfg.broker != "upstox" \
+        or not os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip()
+    done = asked = None
+    while True:
+        now = now_ist()
+        today = now.date()
+        if (done == today or now.weekday() > 4 or STOP_FILE.exists()
+                or not dtime(8, 30) <= now.time() < hhmm(cfg.square_off)):
+            time.sleep(5)
+            continue
+        if needs_login and not logged_in(cfg):
+            slot = (today, now.time() >= dtime(9, 5))       # ask, then remind once
+            if asked != slot:
+                asked = slot
+                notify(f"[{mode}] Good morning. " + phone.ask_login())
+            time.sleep(3)
+            continue
+        if now.time() < dtime(9, 0):
+            time.sleep(5)
+            continue
+        try:
+            cmd_realtime(cfg, args, mode == "live", confirmed=True)
+            done = None if STOP_FILE.exists() else today
+        except SystemExit as e:
+            done = today
+            notify(f"[{mode}] Not trading today: {e}", logging.ERROR)
+        except Exception as e:      # e.g. network down at start: try again
+            log.exception("start failed")
+            notify(f"[{mode}] Could not start ({e}). Trying again in a minute.", logging.ERROR)
+            time.sleep(60)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["demo", "login", "fetch", "backtest", "paper", "live"])
+    ap.add_argument("command", choices=["demo", "login", "fetch", "backtest", "paper", "live",
+                                        "check", "serve"])
     ap.add_argument("--days", type=int, default=60, help="fetch: days of history")
     ap.add_argument("--seed", type=int, help="demo: repeat the same random day")
     ap.add_argument("--delay", type=float, default=0.02, help="demo: seconds per market minute")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S", stream=sys.stdout)
-    if args.command in ("paper", "live"):
+    if args.command in ("paper", "live", "serve"):
         fh = logging.FileHandler(HERE / "bot.log")
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logging.getLogger().addHandler(fh)
     cfg = Config.load(HERE / "config.json")
     if args.command in ("paper", "live"):
-        kite_client()
         cmd_realtime(cfg, args, args.command == "live")
     else:
         {"demo": cmd_demo, "login": cmd_login, "fetch": cmd_fetch,
-         "backtest": cmd_backtest}[args.command](cfg, args)
+         "backtest": cmd_backtest, "check": cmd_check, "serve": cmd_serve}[args.command](cfg, args)
 
 
 if __name__ == "__main__":

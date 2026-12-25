@@ -6,6 +6,7 @@
     "INFY",
     "SBIN"
   ],
+  "broker": "upstox",
   "capital": 100000,
   "risk_per_trade_pct": 0.5,
   "max_position_pct": 25,
@@ -32,10 +33,10 @@
   "entry_timeout_s": 8,
   "stale_data_s": 15,
   "slippage_pct": 0.03,
-  "brokerage_pct": 0.03,
+  "brokerage_pct": 0.1,
   "brokerage_cap": 20,
   "stt_sell_pct": 0.025,
-  "exchange_pct": 0.00322,
+  "exchange_pct": 0.00307,
   "sebi_pct": 0.0001,
   "stamp_buy_pct": 0.003,
   "gst_pct": 18

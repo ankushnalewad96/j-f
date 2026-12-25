@@ -1,10 +1,8 @@
-# Intraday bot for NSE stocks (Zerodha Kite)
+# Intraday bot for NSE stocks (Upstox, also Zerodha)
 
-Runs unattended from login to square-off. Keep all files in one folder. Needs Python 3.10+.
+Python 3.10+, nothing else to install for Upstox. Keep the files in one folder.
 
-## Try it now (no account needed)
-
-    python intraday_bot.py demo
+    python intraday_bot.py demo      # try it now, no account needed
 
 Demo prices are made up and have trends built in. A demo profit means nothing.
 
@@ -12,49 +10,74 @@ Demo prices are made up and have trends built in. A demo profit means nothing.
 
 1. Watches the stocks in `config.json` and marks the 9:15-9:30 high and low.
 2. Buys when a 5-minute candle closes above that high, above VWAP, with normal or better volume. Shorts on the mirror image.
-3. Sizes the trade so a stop-out costs at most 0.5% of capital, and places a stop-loss at the exchange.
+3. Sizes the trade so a stop-out costs at most about 0.5% of capital, and places a stop-loss at the exchange.
 4. Books half at 1.5R and moves the stop to the entry price. The rest trails, with a final target at 3R. (1R = distance from entry to first stop.)
 5. Closes everything at 15:10.
 
-Limits: 3 open positions, 5 trades a day, one try per stock, and everything is closed when the day's loss reaches 1.5% of capital. Change any of these in `config.json`.
+Limits: 3 open positions, 5 trades a day, one try per stock, and everything is closed when the day's loss reaches 1.5% of capital. Prices are read once a second.
 
-## Set up Zerodha
+## Put it on a server
 
-1. Create an app at developers.kite.trade. You need a plan that includes live and historical data.
-2. For live orders, register your static IP in your developer profile there. Home connections usually change IP, so most people use a small cloud server in Mumbai.
-3. Install and set your keys. Never put them in a file you share or in a chat.
+Any small Ubuntu 22.04+ server in India works. Pick one with a **static IP**.
 
-       pip install -U kiteconnect
-       export KITE_API_KEY=...
-       export KITE_API_SECRET=...
+**1. Install.** On the server:
 
-4. Optional phone alerts: also set `TELEGRAM_TOKEN` and `TELEGRAM_CHAT_ID`.
+    git clone -b question_answer_system https://github.com/ankushnalewad96/j-f
+    cd j-f/intraday-bot
+    sudo bash server/install.sh
 
-## Go in this order
+**2. Telegram.** Message @BotFather, create a bot, and send your new bot any message. Get your chat id from @userinfobot.
 
-    python intraday_bot.py login               # every trading morning
-    python intraday_bot.py fetch --days 180    # real price history
-    python intraday_bot.py backtest            # result after charges
-    python intraday_bot.py paper               # live prices, simulated orders
-    python intraday_bot.py live                # real money
+**3. Upstox read-only token.** Create an Analytics Token on the Upstox developer page. It lasts a year and cannot place orders.
 
-Start before 9:15. Go live only if the backtest and at least 4 weeks of paper trading are both profitable after charges, and then start with the smallest `capital` that still trades.
+**4. Fill in the settings.** Keep `BOT_MODE=paper`.
 
-## Stop it
+    sudo nano /etc/intraday-bot.env
+    sudo tradebot check
+    sudo systemctl restart intraday-bot
 
-Create a file named `STOP` in the folder, or press Ctrl+C. Both close all positions and end the session. Delete `STOP` before the next run.
+The bot now paper-trades every weekday by itself and reports on Telegram.
+
+**5. Test on real history.**
+
+    sudo tradebot fetch --days 180
+    sudo tradebot backtest
+
+## Control it from your phone
+
+| Send | What happens |
+|---|---|
+| `/status` | Open positions and the day's P&L |
+| `/stop` | Closes everything and stays stopped until you send `/start` |
+| `/start` | Allows trading again |
+| `/login` | Sends a new Upstox login link (live mode) |
+
+Only your own chat id is obeyed.
+
+## Going live
+
+Do this only if the backtest and at least 4 weeks of paper trading are both profitable after charges.
+
+1. Create an app on the Upstox developer page. Set its redirect address to `https://127.0.0.1/` and register your server's static IP. Upstox rejects orders from any other IP.
+2. In `/etc/intraday-bot.env`, fill in the API key and secret and set `BOT_MODE=live`.
+3. Set a small `capital` in `/opt/intraday-bot/config.json`.
+4. `sudo systemctl restart intraday-bot`
+
+Every trading morning at 8:30 the bot sends a login link. Log in, copy the address of the page you land on, and send it back. It then starts trading with real money, with no further question. If you don't log in, it doesn't trade. Upstox ends every login at 3:30 AM, so this step cannot be skipped.
+
+## Charges
+
+Upstox takes 0.1% or Rs 20 per order, whichever is lower. On small orders this is about three times Zerodha's 0.03%, and a full trade here is up to three orders. The backtest includes these charges. For Zerodha, set `"broker": "zerodha"` and `"brokerage_pct": 0.03`, and see `KITE_API_KEY` / `KITE_API_SECRET` in the code.
 
 ## Know this before going live
 
+- It has not yet been run against a real broker account. Watch the first live days closely.
 - Stops can fail. In a gap, a fast move or a stock locked at its circuit limit, the loss can be larger than planned.
-- If the server or internet dies, the stop-loss stays at the exchange, but targets, trailing and the 15:10 exit do not run. Restart the bot, or close in the Kite app.
-- If you get an "URGENT" message, the bot could not confirm an order and has stopped touching that position. Check Kite at once.
-- Do not trade the same stocks by hand (MIS) while it runs. It refuses to start if its positions and Kite's differ.
+- If the server or internet dies, the stop-loss stays at the exchange, but targets, trailing and the 15:10 exit do not run. The bot restarts itself and picks up its positions. If it can't, close them in the Upstox app.
+- An "URGENT" message means the bot could not confirm an order and has stopped touching that position. Check the Upstox app at once.
+- Do not trade the same stocks intraday by hand while it runs.
 - Run one copy only.
-- The charge rates in `config.json` can change. Compare them with your broker's current list.
 
 ## Files it writes
 
-`trades_paper.csv`, `trades_live.csv`, `bot.log`, `state_*.json` (lets it resume after a restart) and `.kite_token.json` (today's login; keep it private).
-
-`python -m unittest test_bot` runs the tests against a fake broker.
+`trades_paper.csv`, `trades_live.csv`, `bot.log`, `state_*.json` (lets it resume after a restart) and `.broker_token.json` (today's login; keep it private).

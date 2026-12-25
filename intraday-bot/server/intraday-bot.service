@@ -1,0 +1,21 @@
+[Unit]
+Description=Intraday trading bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=tradebot
+WorkingDirectory=/opt/intraday-bot
+EnvironmentFile=/etc/intraday-bot.env
+ExecStart=/usr/bin/python3 -u /opt/intraday-bot/intraday_bot.py serve
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/intraday-bot
+
+[Install]
+WantedBy=multi-user.target

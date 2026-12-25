@@ -1,8 +1,11 @@
 """Run: python -m unittest test_bot    (uses a fake broker, needs no account)"""
-import json, logging, tempfile, unittest
+import gzip, io, json, logging, os, tempfile, time, unittest
+import urllib.error, urllib.parse
+from unittest import mock
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import intraday_bot as b
+import upstox_api as u
 logging.disable(logging.CRITICAL)
 
 
@@ -55,8 +58,9 @@ class Live(unittest.TestCase):
     def setUp(s):
         s.cfg = b.Config(symbols=["X"], entry_timeout_s=0)
         s.k = FakeKite(); s.dir = Path(tempfile.mkdtemp()); s.e = s.engine()
+    def client(s): return s.k
     def engine(s):
-        br = b.LiveBroker(s.k, s.cfg, {"X": 0.05}, sleep=lambda x: None)
+        br = b.LiveBroker(s.client(), s.cfg, {"X": 0.05}, sleep=lambda x: None)
         br._throttle = lambda: None
         w = br._wait; br._wait = lambda oid, sec: w(oid, 0)
         e = b.Engine(s.cfg, br, s.dir, "live", True); e.day, e.clock = T.date(), T
@@ -118,6 +122,93 @@ class Live(unittest.TestCase):
     def test_one_try_per_day(s): s.enter(); s.tick(98); s.enter(); s.flat()
 
 
+KEY = "NSE_EQ|INE1"
+
+
+class FakeUpstox:
+    """Answers Upstox's web addresses in its documented format, on top of FakeKite."""
+    def __init__(s, k): s.k, s.calls = k, []
+    def order(s, o):
+        return dict(order_id=o["order_id"], status=o["status"].lower(), tag=o["tag"], quantity=o["quantity"],
+                    filled_quantity=o["filled_quantity"], average_price=o["average_price"], order_type=o["order_type"],
+                    trigger_price=o.get("trigger_price", 0), transaction_type=o["transaction_type"],
+                    instrument_token=KEY, trading_symbol="X-EQ", status_message=None)
+    def __call__(s, req):
+        url = urllib.parse.urlparse(req.full_url); q = dict(urllib.parse.parse_qsl(url.query))
+        body = json.loads(req.data) if req.data else {}
+        at = (req.get_method(), url.netloc.split(".")[0], url.path); s.calls.append((at, body)); k = s.k
+        if at[2].endswith("NSE.json.gz"):
+            return gzip.compress(json.dumps([dict(segment="NSE_EQ", instrument_type="EQ", tick_size=5.0,
+                                                  trading_symbol="X", instrument_key=KEY)]).encode())
+        if at == ("POST", "api-hft", "/v3/order/place"):
+            assert body["product"] == "I" and body["order_type"] in ("LIMIT", "SL") and body["instrument_token"] == KEY
+            d = {"order_ids": [k.place_order(tradingsymbol="X", **{f: body[f] for f in
+                 ("quantity", "price", "tag", "order_type", "transaction_type", "trigger_price")})]}
+        elif at == ("PUT", "api-hft", "/v3/order/modify"):
+            k.modify_order("", body["order_id"], **{f: body[f] for f in ("quantity", "price", "trigger_price")}); d = {}
+        elif at == ("DELETE", "api-hft", "/v3/order/cancel"):
+            try: k.cancel_order("", q["order_id"]); d = {}
+            except ValueError:
+                raise urllib.error.HTTPError(req.full_url, 400, "", {}, io.BytesIO(b'{"errors":[{"errorCode":"U1","message":"no"}]}'))
+        elif at == ("GET", "api", "/v2/order/details"): d = s.order(k.order_history(q["order_id"])[0])
+        elif at == ("GET", "api", "/v2/order/retrieve-all"): d = [s.order(o) for o in k.orders()]
+        elif at == ("GET", "api", "/v2/portfolio/short-term-positions"):
+            n = k.net.get("X", 0)   # reports shorts unsigned, the harder case
+            d = [dict(product="I", instrument_token=KEY, quantity=abs(n), day_buy_quantity=max(n, 0) + 7, day_sell_quantity=max(-n, 0) + 7)]
+        elif at == ("GET", "api", "/v3/market-quote/quotes"):
+            d = {"NSE_EQ:X": dict(instrument_token=KEY, last_price=99.99999, volume=5, last_trade_time="1757000551130")}
+        else: raise AssertionError(at)
+        return json.dumps(dict(status="success", data=d)).encode()
+
+
+class LiveUpstox(Live):
+    """Every live test again, through the Upstox connection."""
+    def client(s):
+        s.web = FakeUpstox(s.k); p = mock.patch.object(u, "_http", s.web); p.start(); s.addCleanup(p.stop)
+        c = u.Upstox("t"); s.ins = c.instruments(); s.c = c
+        return c
+    def test_tick_is_rupees(s): s.assertEqual(s.ins[0]["tick_size"], 0.05)
+    def test_feed(s):
+        got = []; f = u.PollFeed(s.c, [KEY], got.append); f.once(); f.once()
+        s.assertEqual(len(got), 1); s.assertEqual(got[0][0]["last_price"], 100.0)
+        s.assertEqual(got[0][0]["exchange_timestamp"].isoformat(), "2025-09-04T21:12:31.130000+05:30")
+    def test_short_survives_restart(s):
+        s.enter("SELL"); s.e = s.engine(); s.e.restore(T.date()); s.assertLess(s.k.net["X"], 0); s.tick(102); s.flat()
+    def test_status_words(s):
+        f = u.Upstox._order
+        s.assertEqual(f(dict(status="modified", order_type="SL", filled_quantity=0))["status"], "TRIGGER PENDING")
+        s.assertEqual(f(dict(status="not cancelled", order_type="LIMIT"))["status"], "OPEN")
+    def test_errors(s):
+        for code, kind in ((400, u.InputException), (401, u.TokenException), (503, ConnectionError)):
+            with s.assertRaises(kind): u._raise(urllib.error.HTTPError("", code, "", {}, io.BytesIO(b"x")))
+
+
+class Telegram(unittest.TestCase):
+    def setUp(s):
+        d = Path(tempfile.mkdtemp())
+        for p in (mock.patch.object(b, "STOP_FILE", d / "STOP"), mock.patch.object(b, "TOKEN_FILE", d / "t"),
+                  mock.patch.dict(os.environ, TELEGRAM_TOKEN="x", TELEGRAM_CHAT_ID="42", UPSTOX_API_KEY="k",
+                                  UPSTOX_API_SECRET="s", UPSTOX_REDIRECT_URL="https://127.0.0.1/")):
+            p.start(); s.addCleanup(p.stop)
+        s.cfg = b.Config(); s.p = b.Phone(s.cfg, "paper"); s.sent = []
+    def feed(s, chat, text, age=0):
+        def call(m, **k):
+            s.sent.append((m, k))
+            return [dict(update_id=1, message=dict(message_id=9, chat=dict(id=chat), text=text, date=time.time() - age))] if m == "getUpdates" else {}
+        s.p.call = call; s.p.poll()
+    def test_stranger_ignored(s): s.feed(7, "/stop"); s.assertFalse(b.STOP_FILE.exists()); s.assertEqual(len(s.sent), 1)
+    def test_stop_start(s):
+        s.feed(42, "/stop", age=9999); s.assertTrue(b.STOP_FILE.exists())
+        s.feed(42, "/start", age=9999); s.assertTrue(b.STOP_FILE.exists())
+        s.feed(42, "/start"); s.assertFalse(b.STOP_FILE.exists())
+    def test_login(s):
+        def http(r):
+            s.assertEqual(dict(urllib.parse.parse_qsl(r.data.decode()))["code"], "abc"); return b'{"access_token":"tok"}'
+        with mock.patch.object(u, "_http", http): s.feed(42, "https://127.0.0.1/?code=abc")
+        s.assertTrue(b.logged_in(s.cfg)); s.assertEqual(b.TOKEN_FILE.stat().st_mode & 0o777, 0o600)
+        s.assertIn("deleteMessage", [m for m, _ in s.sent])
+
+
 class Sim(unittest.TestCase):
     def test_many_days(s):
         cfg = b.Config()
@@ -140,8 +231,8 @@ class Sim(unittest.TestCase):
     def test_late_tick(s):
         d = b.SymbolData(b.Config()); d.add(T, 1, 1); d.close_due(T + timedelta(minutes=5)); d.add(T + timedelta(minutes=4), 2, 1)
         s.assertEqual((len(d.candles), d.current, d.candles[0].volume), (1, None, 2))
-    def test_charges(s):  # 25,000 buy + sell: worked by hand
-        c = b.Config(); s.assertAlmostEqual(b.charges(c, "BUY", 100, 250) + b.charges(c, "SELL", 100, 250), 26.66, 1)
+    def test_charges(s):  # 25,000 buy + sell, by hand: 40 + 1.535 + .05 + 7.485 GST + 6.25 + .75
+        c = b.Config(); s.assertAlmostEqual(b.charges(c, "BUY", 100, 250) + b.charges(c, "SELL", 100, 250), 56.07, 2)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-.kite_token.json
+.broker_token.json
 .env
 state_*
 trades_*.csv
