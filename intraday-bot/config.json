@@ -67,7 +67,7 @@
   "trail_r": 1.0,
   "trail_step_r": 0.25,
   "last_entry": "14:00",
-  "square_off": "15:10",
+  "square_off": "15:00",
   "limit_buffer_pct": 0.15,
   "sl_limit_buffer_pct": 0.5,
   "entry_timeout_s": 8,

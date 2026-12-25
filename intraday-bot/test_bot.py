@@ -109,7 +109,7 @@ class Live(unittest.TestCase):
         s.k.timeout = "placed"; s.k.dead = True; s.enter()
         s.assertTrue(s.e.pos["X"].frozen and s.e.halted); n = len(s.k.o); s.tick(90); s.assertEqual(len(s.k.o), n)
         s.k.dead = False; s.k.px = 99; s.e = s.engine(); s.e.restore(T.date()); s.tick(99); s.flat()
-    def test_square_off(s): s.enter(); s.e.step(T.replace(hour=15, minute=10)); s.flat()
+    def test_square_off(s): s.enter(); s.e.step(T.replace(hour=15, minute=0)); s.flat()
     def test_daily_loss(s):
         s.enter(); s.e.realised = -1500; s.e.step(T); s.flat(); s.assertEqual(s.e.halted, "daily loss limit")
     def test_daily_loss_after_other_halt(s):
@@ -120,6 +120,22 @@ class Live(unittest.TestCase):
     def test_foreign_position_refused(s):
         s.k.net["X"] = 5
         with s.assertRaises(SystemExit): s.e.restore(T.date())
+    def test_closed_by_broker_never_reverses(s):
+        for side in ("BUY", "SELL"):
+            for how in ("stop cancelled", "stop left"):
+                with s.subTest(side + how):
+                    s.setUp(); s.enter(side); s.k.net["X"] = 0
+                    if how == "stop cancelled": s.working()[0]["status"] = "CANCELLED"; s.tick(100.1)
+                    s.e.step(T); s.flat()
+    def test_leftover_stop_reversal_is_undone(s):
+        for side, px in (("BUY", 98.9), ("SELL", 101.1)):
+            with s.subTest(side):
+                s.setUp(); s.enter(side); s.k.net["X"] = 0; s.tick(px); s.assertNotEqual(s.k.net["X"], 0)
+                s.e.step(T); s.flat(); n = len(s.k.o); s.e.step(T); s.assertEqual(len(s.k.o), n)
+    def test_target_after_outside_close(s):
+        for side, px in (("BUY", 101.5), ("SELL", 98.5)):
+            with s.subTest(side): s.setUp(); s.enter(side); s.k.net["X"] = 0; s.tick(px); s.e.step(T); s.flat()
+    def test_half_closed_outside(s): s.enter(); s.k.net["X"] -= 40; s.e.step(T.replace(hour=15)); s.flat()
     def test_one_try_per_day(s): s.enter(); s.tick(98); s.enter(); s.flat()
 
 
@@ -302,7 +318,7 @@ class Sim(unittest.TestCase):
             s.assertEqual(e.pos, {}); s.assertLessEqual(e.entries, cfg.max_trades_per_day)
             s.assertAlmostEqual(e.realised, sum(t["net"] for t in e.trades), delta=.2)
             s.assertGreater(e.realised, -cfg.capital * .025); n += e.entries
-            for t in e.trades: s.assertLessEqual(t["time"], "15:10:00")
+            for t in e.trades: s.assertLessEqual(t["time"], "15:00:00")
         s.assertGreater(n, 50)
     def test_no_lookahead(s):
         cfg = b.Config(); day = date(2025, 1, 1)

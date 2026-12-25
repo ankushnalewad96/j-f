@@ -107,7 +107,7 @@ class Config:
     trail_step_r: float = 0.25
     # clock (IST)
     last_entry: str = "14:00"
-    square_off: str = "15:10"
+    square_off: str = "15:00"     # before every Upstox cut-off (15:05 was the earliest)
     # execution
     limit_buffer_pct: float = 0.15    # marketable-limit offset
     sl_limit_buffer_pct: float = 0.5  # gap between SL trigger and limit
@@ -155,8 +155,8 @@ class Config:
             "opening range must be a multiple of the candle length":
                 self.candle_minutes > 0 and self.opening_range_minutes > 0
                 and self.opening_range_minutes % self.candle_minutes == 0,
-            "times must satisfy last_entry < square_off <= 15:15":
-                hhmm(self.last_entry) < hhmm(self.square_off) <= dtime(15, 15),
+            "times must satisfy last_entry < square_off <= 15:05":
+                hhmm(self.last_entry) < hhmm(self.square_off) <= dtime(15, 5),
         }
         bad = [msg for msg, ok in checks.items() if not ok]
         if bad:
@@ -559,6 +559,7 @@ class Engine:
         self.halted = ""
         self.day: date | None = None
         self.sl_checked: dict[str, float] = {}
+        self.stopped: dict = {}     # stops that filled and still need a check
 
     # persistence ---------------------------------------------------------
     @property
@@ -570,7 +571,7 @@ class Engine:
             return
         s = dict(day=str(self.day), realised=self.realised, entries=self.entries,
                  attempted=self.attempted, halted=self.halted, trades=self.trades,
-                 positions=[asdict(p) for p in self.pos.values()])
+                 stopped=self.stopped, positions=[asdict(p) for p in self.pos.values()])
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(s, indent=1))
         os.replace(tmp, self.state_file)
@@ -584,6 +585,7 @@ class Engine:
                 self.realised, self.entries = s["realised"], s["entries"]
                 self.attempted, self.halted = s["attempted"], s["halted"]
                 self.trades = s["trades"]
+                self.stopped = {k: tuple(v) for k, v in s.get("stopped", {}).items()}
                 if self.halted in ("Ctrl+C", "STOP file"):
                     self.halted = ""
                 for p in s["positions"]:
@@ -602,7 +604,7 @@ class Engine:
             return
         for p in list(self.pos.values()):       # stops that filled while we were away
             if p.sl_id and not p.frozen:
-                self._check_stop(p, force=True)
+                self._check_stop(p, force=True, strict=True)
         self.broker.cancel_strays({p.sl_id for p in self.pos.values()})
         held = self.broker.net_positions()
         for p in list(self.pos.values()):       # adopt what an unclear order really did
@@ -614,7 +616,8 @@ class Engine:
                     self.pos.pop(p.symbol)
         ours = {p.symbol: p.sign * p.qty for p in self.pos.values()}
         diff = [f"{s}: broker {held.get(s, 0)}, bot {ours.get(s, 0)}"
-                for s in self.cfg.symbols if held.get(s, 0) != ours.get(s, 0)]
+                for s in self.cfg.symbols if held.get(s, 0) != ours.get(s, 0)
+                and s not in self.stopped]
         if diff:
             raise SystemExit("Positions do not match your broker, so the bot will not start. "
                              "These may have NO stop-loss. Fix them in your broker app first:\n  "
@@ -688,8 +691,12 @@ class Engine:
                 except OrderUncertain as e:     # cancelling again later is safe
                     raise RuntimeError(e) from e
                 p.sl_id = None
+                if f.qty:
+                    self.stopped[p.symbol] = (p.sign, f.qty)
                 self._book(p, min(f.qty, p.qty), f.avg, "stop-loss")
             for attempt in range(4):
+                if p.qty > 0:
+                    self._sync(p, price)
                 if p.qty <= 0:
                     return
                 f = self.broker.execute(p.symbol, opposite(p.side), p.qty, price, urgent=attempt)
@@ -703,21 +710,97 @@ class Engine:
         if p.qty > 0:
             self.save()
 
+    def _sync(self, p: Position, price: float, only_check=False) -> bool:
+        """Never sell what we no longer hold: the broker's own square-off, or you in the
+        app, may have closed it. True if the broker holds less than we think."""
+        if self.broker.simulated:
+            return False
+        for wait in (1, 1, 1, 0):       # the position list can lag behind a fill
+            net = self.broker.net_positions().get(p.symbol, 0) * p.sign
+            held = max(0, net)
+            if held >= p.qty:
+                return False
+            if wait:
+                self.broker.sleep(wait)
+        if not only_check:
+            if net < 0:         # we are the wrong way round, see _undo_reversal
+                self.stopped[p.symbol] = (p.sign, min(-net, p.size))
+            notify(f"{p.symbol}: {p.qty - held} shares were closed outside the bot. "
+                   "The price in the log is an estimate.", logging.WARNING, self.quiet)
+            self._book(p, p.qty - held, price, "closed outside the bot")
+        return True
+
+    def _undo_reversal(self):
+        """If a position was closed elsewhere and our stop then filled too, we are now
+        the wrong way round. Close that, once, and never more than the stop traded."""
+        if self.broker.simulated:
+            return
+        for sym, (sign, qty) in list(self.stopped.items()):
+            if sym in self.pos:
+                continue
+            try:
+                for wait in (2, 0):     # look twice, the list can lag
+                    wrong = -sign * self.broker.net_positions().get(sym, 0)
+                    if wait and wrong > 0:
+                        self.broker.sleep(wait)
+                if wrong <= 0:
+                    del self.stopped[sym]
+                    continue
+                wrong = min(wrong, qty)
+                side = "BUY" if sign > 0 else "SELL"
+                notify(f"{sym}: the stop filled after the position was closed elsewhere. "
+                       f"Closing the extra {wrong} shares.", logging.WARNING, self.quiet)
+                f = self.broker.execute(sym, side, wrong, self.data[sym].last_price, urgent=1)
+                if f.qty >= wrong:
+                    del self.stopped[sym]
+                else:
+                    self.stopped[sym] = (sign, wrong - f.qty)
+            except OrderUncertain as e:
+                del self.stopped[sym]
+                self.halt("order state unknown")
+                notify(f"URGENT {sym}: order state unknown ({e}). Check your broker app now.",
+                       logging.CRITICAL, self.quiet)
+            except Exception as e:
+                log.warning("%s: check after stop failed (%s)", sym, e)
+
+    def _watch_positions(self):
+        """Every 30 seconds: a position closed elsewhere must not leave its stop behind."""
+        if self.broker.simulated or not self.pos or time.monotonic() - self.synced < 30:
+            return
+        self.synced = time.monotonic()
+        for p in list(self.pos.values()):
+            if p.frozen or p.exiting or not p.sl_id:
+                continue
+            px = self.data[p.symbol].last_price or p.entry
+            try:
+                if self._sync(p, px, only_check=True) and not self._check_stop(p, force=True):
+                    self.exit(p, px, "closed outside the bot")
+            except Exception as e:
+                log.warning("%s: position check failed (%s)", p.symbol, e)
+                self.synced -= 25       # try again in 5 seconds
+
     def exit_all(self, reason: str):
         for p in list(self.pos.values()):
             self.exit(p, self.data[p.symbol].last_price or p.entry, reason)
 
-    def _check_stop(self, p: Position, force=False) -> bool:
+    def _check_stop(self, p: Position, force=False, strict=False) -> bool:
         """True if the position was closed, or is being closed, by its stop."""
         if not self.broker.simulated and not force:
             if time.monotonic() - self.sl_checked.get(p.symbol, 0) < 1:
                 return False
         self.sl_checked[p.symbol] = time.monotonic()
-        f = self.broker.stop_status(p.sl_id)
+        try:
+            f = self.broker.stop_status(p.sl_id)
+        except Exception as e:      # keep managing by price; the stop is still at the exchange
+            if strict:
+                raise
+            log.warning("%s: stop status unavailable (%s)", p.symbol, e)
+            return False
         if f.done:
             p.sl_id = None
             reason = "trailing stop" if p.booked else "stop-loss"
             if f.qty:
+                self.stopped[p.symbol] = (p.sign, f.qty)
                 self._book(p, min(f.qty, p.qty), f.avg, reason)
             if p.qty > 0:       # stop was cancelled or rejected outside the bot
                 p.exiting = "stop order missing"
@@ -775,6 +858,11 @@ class Engine:
 
     def _book_part(self, p: Position, part: int, price: float):
         # Shrink the stop BEFORE selling, so both can never fill for more than we hold.
+        try:
+            if self._sync(p, price, only_check=True):
+                return self.exit(p, price, "closed outside the bot")
+        except Exception as e:      # cannot confirm what we hold: try on the next price
+            return log.warning("%s: booking delayed (%s)", p.symbol, e)
         p.booked = True
         keep = p.qty - part
         if not self._move_stop(p, keep, p.entry):
@@ -841,6 +929,8 @@ class Engine:
     def step(self, now: datetime):
         """Close due candles, act on signals, enforce the day's limits."""
         self.clock = now
+        self._undo_reversal()
+        self._watch_positions()
         if now.time() >= hhmm(self.cfg.square_off):
             self.halt("square-off time")
             self.exit_all("square-off")
@@ -867,6 +957,7 @@ class Engine:
                         self.enter(s)
 
     clock = datetime.min
+    synced = float("-inf")
     grace = 0.0     # seconds to wait for late ticks before closing a candle
 
 
@@ -1372,7 +1463,7 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
                 if stop_file.exists():
                     eng.halt("STOP file")
                     eng.exit_all("manual stop")
-                if eng.halted and not eng.pos:
+                if eng.halted and not eng.pos and not eng.stopped:
                     break
                 if eng.halted and all(p.frozen for p in eng.pos.values()) \
                         and now.time() >= CLOSE:

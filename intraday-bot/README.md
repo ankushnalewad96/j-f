@@ -51,6 +51,12 @@ The software is useful for paper trading and for testing other strategies. This 
 
 Price data: github.com/nathamlan2020-create/nsedata (not included here).
 
+### Order safety on real days
+
+`python test_real.py --faults 3` replays the days in `./data` through the live order code against a simulated exchange, with lost requests, part fills, rejected orders, failed status checks, restarts and positions closed outside the bot.
+
+Result on 1,684 real trading days, January 2020 to October 2026, each run once cleanly and three times with faults: 6,736 runs, 20,387 trades, no run ended with a wrong position, a missing stop or a wrong P&L. This shows that orders are handled safely, not that the strategy earns money: the clean runs lost about Rs 4.1 lakh.
+
 ### Search for a better intraday strategy
 
 268 other intraday rules were tested on 33 large stocks: gaps, morning momentum and reversal, relative strength, market direction, VWAP distance, volume surges and "stocks in play" breakouts. Rules were chosen on 2015-2019 and checked on 2020 to July 2026.
@@ -63,7 +69,7 @@ None earned enough to cover costs. The steadiest was following stocks that are f
 2. Buys when a 5-minute candle closes above that high, above VWAP, with normal or better volume. Shorts on the mirror image.
 3. Sizes the trade so a stop-out costs at most about 0.5% of capital, and places a stop-loss at the exchange.
 4. Books half at 1.5R and moves the stop to the entry price. The rest trails, with a final target at 3R. (1R = distance from entry to first stop.)
-5. Closes everything at 15:10.
+5. Closes everything at 15:00, before the broker's own cut-off.
 
 Limits: 3 open positions, 5 trades a day, one try per stock, and everything is closed when the day's loss reaches 1.5% of capital. Prices are read once a second.
 
@@ -151,7 +157,7 @@ Upstox takes 0.1% or Rs 20 per order, whichever is lower. On small orders this i
 
 - It has not yet been run against a real broker account. Watch the first live days closely.
 - Stops can fail. In a gap, a fast move or a stock locked at its circuit limit, the loss can be larger than planned.
-- If the server or internet dies, the stop-loss stays at the exchange, but targets, trailing and the 15:10 exit do not run. The bot restarts itself and picks up its positions. If it can't, close them in the Upstox app.
+- If the server or internet dies, the stop-loss stays at the exchange, but targets, trailing and the 15:00 exit do not run. The bot restarts itself and picks up its positions. If it can't, close them in the Upstox app.
 - An "URGENT" message means the bot could not confirm an order and has stopped touching that position. Check the Upstox app at once.
 - Do not trade the same stocks intraday by hand while it runs.
 - Run one copy only.
