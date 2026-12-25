@@ -16,12 +16,27 @@ Demo prices are made up and have trends built in. A demo profit means nothing.
 
 Limits: 3 open positions, 5 trades a day, one try per stock, and everything is closed when the day's loss reaches 1.5% of capital. Prices are read once a second.
 
+## The AI
+
+`python intraday_bot.py learn` (or `learn.bat`) downloads about a year of 1-minute prices for 30 large stocks, replays every past breakout, and learns which ones paid after charges. At each one it reads 16 indicators: RSI, EMA trend, MACD, VWAP distance, breakout strength, opening range, ATR, volume, Bollinger position, candle shape, the last three candles, time of day and others.
+
+It is then tested only on days later than those it learned from. It passes if, on those unseen days, it made money after charges, beat the plain rules, and did so by more than luck would explain.
+
+- **Passed:** at each new breakout it estimates the result, and the bot trades only if that is above zero.
+- **Not passed:** in paper mode it only watches and reports its score. Live mode does not open trades.
+- It can only skip trades. It cannot raise the size, move a stop or lift a loss limit.
+- While `start.bat` or the server runs, it retrains itself every week outside market hours. A model older than 30 days, or trained with different settings, stops being used.
+- `"ai": "off"` in `config.json` trades the plain rules, in live mode too.
+
+Passing is evidence, not a promise. Markets change.
+
 ## Run it on a Windows PC
 
 1. Install Python 3.10+ from python.org and tick **Add python.exe to PATH**.
 2. On GitHub, choose the `question_answer_system` branch, then Code > Download ZIP, and unzip it.
 3. In the `intraday-bot` folder, double-click `demo.bat` to see it work. No account needed.
-4. Double-click `start.bat`. The first time, it opens `bot.env` in Notepad. Fill in the Telegram and Analytics Token lines (steps 2 and 3 of the server section), keep `BOT_MODE=paper`, save, and run `start.bat` again.
+4. Set up and run `start.bat`. The first time, it opens `bot.env` in Notepad. Fill in the Telegram and Analytics Token lines (steps 2 and 3 of the server section), keep `BOT_MODE=paper`, save, and run `start.bat` again.
+5. Double-click `learn.bat` to train the AI. Do this outside market hours.
 
 Keep the window open and the PC on, awake and online from 9:00 to 15:15. Closing the lid can still put a laptop to sleep. If the bot starts after 9:15 it loads the morning's prices and carries on.
 
@@ -51,8 +66,8 @@ The bot now paper-trades every weekday by itself and reports on Telegram.
 
 **5. Test on real history.**
 
-    sudo tradebot fetch --days 180
-    sudo tradebot backtest
+    sudo tradebot learn       # trains and tests the AI
+    sudo tradebot backtest    # plain rules, for comparison
 
 ## Control it from your phone
 
@@ -67,7 +82,7 @@ Only your own chat id is obeyed.
 
 ## Going live
 
-Do this only if the backtest and at least 4 weeks of paper trading are both profitable after charges.
+Do this only if the AI has passed its test and at least 4 weeks of paper trading are profitable after charges.
 
 1. Create an app on the Upstox developer page. Set its redirect address to `https://127.0.0.1/` and register your server's static IP. Upstox rejects orders from any other IP.
 2. In `/etc/intraday-bot.env`, fill in the API key and secret and set `BOT_MODE=live`.

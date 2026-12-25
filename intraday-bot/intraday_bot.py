@@ -6,6 +6,7 @@ Autonomous intraday bot for NSE equities (Upstox or Zerodha).
   python intraday_bot.py login                daily broker login
   python intraday_bot.py fetch --days 60      download 1-minute candles to ./data
   python intraday_bot.py backtest             run the strategy on ./data/*.csv
+  python intraday_bot.py learn                download history and train the AI
   python intraday_bot.py paper                real live prices, simulated orders
   python intraday_bot.py live                 REAL orders, REAL money
   python intraday_bot.py check                test the broker connection, no orders
@@ -35,9 +36,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
+
+import learner
 
 HERE = Path(__file__).resolve().parent
 IST = timezone(timedelta(hours=5, minutes=30))   # fixed: India has no clock changes
@@ -59,6 +62,15 @@ def hhmm(s: str) -> dtime:
 class Config:
     symbols: list = field(default_factory=lambda: [
         "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"])
+    # AI: "auto" = use it once it has passed its test on unseen days
+    #     "off"  = plain rules only
+    ai: str = "auto"
+    learn_days: int = 365
+    learn_symbols: list = field(default_factory=lambda: [
+        "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "TCS", "AXISBANK", "KOTAKBANK",
+        "LT", "ITC", "BHARTIARTL", "HINDUNILVR", "BAJFINANCE", "MARUTI", "SUNPHARMA", "TITAN",
+        "ULTRACEMCO", "NTPC", "POWERGRID", "TATASTEEL", "JSWSTEEL", "HINDALCO", "ONGC",
+        "COALINDIA", "ADANIPORTS", "WIPRO", "TECHM", "HCLTECH", "DRREDDY", "CIPLA"])
     broker: str = "upstox"        # upstox or zerodha
     capital: float = 100000        # rupees the bot may use
     # risk
@@ -113,6 +125,7 @@ class Config:
     def validate(self):
         checks = {
             "broker must be upstox or zerodha": self.broker in ("upstox", "zerodha"),
+            "ai must be auto or off": self.ai in ("auto", "off"),
             "symbols must not be empty": bool(self.symbols),
             "symbols must be unique": len(set(self.symbols)) == len(self.symbols),
             "capital must be positive": self.capital > 0,
@@ -525,6 +538,7 @@ class Engine:
         self.trades: list[dict] = []
         self.attempted: list[str] = []
         self.entries = 0
+        self.judge = None       # AI: (signal, candles) -> (take it?, note)
         self.halted = ""
         self.day: date | None = None
         self.sl_checked: dict[str, float] = {}
@@ -824,6 +838,14 @@ class Engine:
                 age = now - d.candles[-1].start - timedelta(minutes=self.cfg.candle_minutes)
                 if age <= timedelta(seconds=30):
                     s = breakout_signal(self.cfg, sym, d.candles)
+                    if s and sym not in self.attempted and self.judge:
+                        take, note = self.judge(s, d.candles)
+                        if not self.halted:
+                            notify(f"[{self.mode}] {sym} {s.side} breakout: {note}", quiet=self.quiet)
+                        if not take:    # learned on the first breakout of a day only
+                            self.attempted.append(sym)
+                            self.save()
+                            continue
                     if s:
                         self.enter(s)
 
@@ -853,9 +875,11 @@ def synthetic_day(day: date, seed: int, price: float) -> list[Candle]:
     return out
 
 
-def run_day(cfg, bars: dict, broker=None, folder=None, mode="backtest", quiet=True, delay=0.0):
+def run_day(cfg, bars: dict, broker=None, folder=None, mode="backtest", quiet=True, delay=0.0,
+            judge=None):
     """Replay one day of 1-minute bars through the same engine used live."""
     eng = Engine(cfg, broker or PaperBroker(cfg), folder, mode, quiet)
+    eng.judge = judge
     times = sorted({c.start for cs in bars.values() for c in cs})
     index = {s: {c.start: c for c in cs} for s, cs in bars.items()}
     eng.day, eng.clock = times[0].date(), times[0]
@@ -948,6 +972,7 @@ def cmd_backtest(cfg, args):
             w.writeheader()
             w.writerows(trades)
         print("Every trade is in backtest_trades.csv")
+    print("This is the plain rules without AI. For the AI's test on unseen days, run: learn")
 
 
 # ───────────────────────────── broker session ─────────────────────────────
@@ -1051,25 +1076,137 @@ def instruments(k, symbols) -> dict:
     return found
 
 
-def cmd_fetch(cfg, args):
+def fetch(cfg, days: int):
+    """Download 1-minute history, adding only what is missing."""
     k = broker_client(cfg, trading=False)
-    (HERE / "data").mkdir(exist_ok=True)
-    end = now_ist()
-    for s, ins in instruments(k, cfg.symbols).items():
-        rows, start = [], end - timedelta(days=args.days)
-        while start < end:
-            stop = min(start + timedelta(days=27), end)
-            rows += k.historical_data(ins["instrument_token"], start, stop, "minute")
-            start = stop + timedelta(minutes=1)
-            time.sleep(0.4)
-        seen = {r["date"]: r for r in rows}
-        with (HERE / "data" / f"{s}.csv").open("w", newline="") as fh:
+    folder = HERE / "data"
+    folder.mkdir(exist_ok=True)
+    want = list(dict.fromkeys(cfg.symbols + cfg.learn_symbols))
+    ins = {i["tradingsymbol"]: i for i in k.instruments("NSE") if i["tradingsymbol"] in want}
+    end = datetime.combine(now_ist().date(), dtime(0)) - timedelta(minutes=1)   # full days only
+    for s in want:
+        if s not in ins:
+            log.warning("%s is not on NSE any more, skipped", s)
+            continue
+        f, old = folder / f"{s}.csv", []
+        start = end - timedelta(days=days)
+        if f.exists():
+            with f.open() as fh:
+                old = list(csv.reader(fh))[1:]
+            if old and datetime.fromisoformat(old[0][0]).replace(tzinfo=None) <= start + timedelta(days=10):
+                start = datetime.fromisoformat(old[-1][0]).replace(tzinfo=None)
+        seen = {r[0]: r for r in old}
+        try:
+            while start < end:
+                stop = min(start + timedelta(days=27), end)
+                for r in k.historical_data(ins[s]["instrument_token"], start, stop, "minute"):
+                    d = r["date"].isoformat()
+                    seen[d] = [d, r["open"], r["high"], r["low"], r["close"], r["volume"]]
+                start = stop + timedelta(minutes=1)
+                time.sleep(0.4)
+        except Exception as e:
+            log.warning("%s: download failed (%s), skipped", s, e)
+            continue
+        tmp = f.with_suffix(".tmp")
+        with tmp.open("w", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["date", "open", "high", "low", "close", "volume"])
-            for d in sorted(seen):
-                r = seen[d]
-                w.writerow([d.isoformat(), r["open"], r["high"], r["low"], r["close"], r["volume"]])
+            w.writerows(seen[d] for d in sorted(seen))
+        os.replace(tmp, f)
         print(f"{s}: {len(seen)} candles")
+
+
+def cmd_fetch(cfg, args):
+    fetch(cfg, args.days)
+
+
+# ───────────────────────────── AI ─────────────────────────────
+MODEL_FILE = HERE / "ai_model.json"
+
+
+def collect_lessons(cfg, days: dict) -> list:
+    """Replay every past breakout through the real engine and note how it ended."""
+    lessons = []
+    for day, bars in days.items():
+        for sym, cs in bars.items():
+            found = []
+
+            def judge(sig, candles):
+                risk = min(cfg.capital * cfg.risk_per_trade_pct / 100 / sig.stop_distance,
+                           cfg.capital * cfg.max_position_pct / 100 / sig.price)
+                found.append((learner.features(candles, sig.side), int(risk) * sig.stop_distance))
+                return True, ""
+            eng = run_day(replace(cfg, symbols=[sym]), {sym: cs}, judge=judge)
+            if found and eng.entries and found[-1][1] > 0:
+                lessons.append(dict(day=str(day), symbol=sym, x=found[-1][0],
+                                    r=eng.realised / found[-1][1]))
+    return lessons
+
+
+def cmd_learn(cfg, args=None, download=True):
+    if download:
+        fetch(cfg, cfg.learn_days)
+    level = log.level
+    log.setLevel(logging.ERROR)
+    try:
+        print("Studying past breakouts. This can take several minutes.")
+        days = load_csvs(HERE / "data", list(dict.fromkeys(cfg.symbols + cfg.learn_symbols)))
+        since = now_ist().date() - timedelta(days=cfg.learn_days)
+        res = learner.learn(collect_lessons(cfg, {d: b for d, b in days.items() if d >= since}))
+    finally:
+        log.setLevel(level)
+    res["trained"] = str(now_ist().date())
+    res["rules_used"] = rules_id(cfg)
+    tmp = MODEL_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(res))
+    os.replace(tmp, MODEL_FILE)
+    notify(learner.summary(res))
+
+
+def rules_id(cfg) -> str:
+    """The model only fits the trading rules it was trained with."""
+    skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
+            "max_trades_per_day", "max_daily_loss_pct", "entry_timeout_s", "stale_data_s", "broker"}
+    return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
+
+
+def load_ai(cfg):
+    """(model or None, passed its test?, one-line explanation)"""
+    if cfg.ai == "off":
+        return None, False, "AI is off"
+    try:
+        res = json.loads(MODEL_FILE.read_text())
+        age = (now_ist().date() - date.fromisoformat(res["trained"])).days
+    except (OSError, ValueError, KeyError):
+        return None, False, "AI has not been trained yet (run: learn)"
+    if "model" not in res:
+        return None, False, "AI not ready: " + res["why"]
+    if res["rules_used"] != rules_id(cfg):
+        return None, False, "settings changed since the AI was trained (run: learn)"
+    if age > 30:
+        return res["model"], False, f"AI training is {age} days old (run: learn)"
+    if not res["approved"]:
+        return res["model"], False, f"AI did not pass its test: {res['why']}"
+    return res["model"], True, "AI passed its test and is choosing the trades"
+
+
+def model_age(cfg) -> int:
+    try:
+        res = json.loads(MODEL_FILE.read_text())
+        if res["rules_used"] == rules_id(cfg):
+            return (now_ist().date() - date.fromisoformat(res["trained"])).days
+    except (OSError, ValueError, KeyError):
+        pass
+    return 999
+
+
+def ai_judge(model, passed: bool):
+    def judge(sig, candles):
+        r = learner.score(model, learner.features(candles, sig.side))
+        if not passed:
+            return True, f"AI expects {r:+.2f}R (watching only)"
+        return r > 0, f"AI expects {r:+.2f}R, " + ("taking it" if r > 0 else "skipped")
+    return judge
 
 
 # ───────────────────────────── realtime ─────────────────────────────
@@ -1111,6 +1248,13 @@ def start_feed(cfg, k, tokens, on_ticks):
     return ws
 
 
+def has_open_state() -> bool:
+    try:
+        return bool(json.loads((HERE / "state_live.json").read_text())["positions"])
+    except (OSError, ValueError, KeyError):
+        return False
+
+
 CURRENT: dict = {}      # the running engine, for /status
 
 
@@ -1136,6 +1280,10 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     if now.time() >= hhmm(cfg.square_off):
         raise SystemExit("Too late: past today's square-off time.")
     ins = instruments(k, cfg.symbols)
+    model, passed, about = load_ai(cfg)
+    if live and cfg.ai == "auto" and not passed and not has_open_state():
+        raise SystemExit(f"{about}. Live trading waits until the AI passes. "
+                         'To trade the plain rules anyway, set "ai": "off" in config.json.')
     if live:
         worst = cfg.capital * cfg.max_daily_loss_pct / 100
         print(f"\nLIVE: real orders on {', '.join(cfg.symbols)}\n"
@@ -1148,7 +1296,11 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
         broker = PaperBroker(cfg)
     eng = Engine(cfg, broker, HERE, "live" if live else "paper")
     eng.clock, eng.grace = now, 2
+    if model:
+        eng.judge = ai_judge(model, passed)
     eng.restore(now.date())
+    if live and cfg.ai == "auto" and not passed:    # still look after open positions
+        eng.halt(about)
     backfill(k, ins, eng, now)
 
     q: queue.Queue = queue.Queue()
@@ -1160,7 +1312,7 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     volume: dict = {}
     heard = {s: 0.0 for s in cfg.symbols}
     errors, last_status, last_rest = 0, 0.0, 0.0
-    notify(f"[{eng.mode}] Bot started on {', '.join(cfg.symbols)}")
+    notify(f"[{eng.mode}] Bot started on {', '.join(cfg.symbols)}. {about}.")
     try:
         while True:
             try:
@@ -1334,10 +1486,18 @@ def cmd_serve(cfg, args):
     notify(f"Server started in {mode} mode.")
     needs_login = mode == "live" or cfg.broker != "upstox" \
         or not os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip()
-    done = asked = None
+    needs_token = not os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip()
+    done = asked = studied = None
     while True:
         now = now_ist()
         today = now.date()
+        if cfg.ai == "auto" and studied != today and (now.weekday() > 4 or now.time() >= dtime(16, 0)) \
+                and (logged_in(cfg) or cfg.broker == "upstox" and not needs_token) and model_age(cfg) >= 7:
+            studied = today
+            try:
+                cmd_learn(cfg)
+            except (Exception, SystemExit) as e:
+                notify(f"AI training failed: {e}", logging.ERROR)
         if (done == today or now.weekday() > 4 or STOP_FILE.exists()
                 or not dtime(8, 30) <= now.time() < hhmm(cfg.square_off)):
             time.sleep(5)
@@ -1372,7 +1532,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["demo", "login", "fetch", "backtest", "paper", "live",
-                                        "check", "serve"])
+                                        "check", "serve", "learn"])
     ap.add_argument("--days", type=int, default=60, help="fetch: days of history")
     ap.add_argument("--seed", type=int, help="demo: repeat the same random day")
     ap.add_argument("--delay", type=float, default=0.02, help="demo: seconds per market minute")
@@ -1388,7 +1548,7 @@ def main():
         cmd_realtime(cfg, args, args.command == "live")
     else:
         {"demo": cmd_demo, "login": cmd_login, "fetch": cmd_fetch,
-         "backtest": cmd_backtest, "check": cmd_check, "serve": cmd_serve}[args.command](cfg, args)
+         "backtest": cmd_backtest, "check": cmd_check, "learn": cmd_learn, "serve": cmd_serve}[args.command](cfg, args)
 
 
 if __name__ == "__main__":

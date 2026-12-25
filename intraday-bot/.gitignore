@@ -9,3 +9,5 @@ STOP
 data/
 __pycache__/
 bot.env
+ai_model.json
+*.tmp

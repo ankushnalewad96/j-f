@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 import intraday_bot as b
 import upstox_api as u
+import learner, random
 logging.disable(logging.CRITICAL)
 
 
@@ -211,6 +212,37 @@ class Telegram(unittest.TestCase):
         s.assertTrue(b.logged_in(s.cfg))
         if os.name != "nt": s.assertEqual(b.TOKEN_FILE.stat().st_mode & 0o777, 0o600)
         s.assertIn("deleteMessage", [m for m, _ in s.sent])
+
+
+class AI(unittest.TestCase):
+    def lessons(s, seed, edge, n=250):
+        r = random.Random(seed); out = []
+        for d in range(n):
+            for _ in range(10):
+                x = [r.gauss(0, 1) for _ in learner.NAMES]
+                out.append(dict(day=str(date(2025, 1, 1) + timedelta(days=d)), x=x, r=-.15 + edge * x[3] + r.gauss(0, 1)))
+        return out
+    def test_finds_real_pattern(s):
+        m = learner.learn(s.lessons(1, .4)); s.assertTrue(m["approved"], m["why"]); s.assertEqual(m["top"][0][0], learner.NAMES[3])
+    def test_rejects_noise(s): s.assertLessEqual(sum(learner.learn(s.lessons(i, 0))["approved"] for i in range(10)), 0)
+    def test_needs_data(s): s.assertFalse(learner.learn(s.lessons(1, .4, 20))["approved"])
+    def test_features_flip_for_shorts(s):
+        up = b.synthetic_day(date(2025, 1, 1), 5, 500)[:30]
+        dn = [b.Candle(c.start, 1000 - c.open, 1000 - c.low, 1000 - c.high, 1000 - c.close, c.volume) for c in up]
+        for n, p, q in zip(learner.NAMES, learner.features(up, "BUY"), learner.features(dn, "SELL")):
+            if n not in ("long or short", "opening range width", "volatility (ATR)", "move since open"): s.assertAlmostEqual(p, q, 6, n)
+    def test_skip_blocks_trade(s):
+        cfg = b.Config(); day = date(2025, 1, 1)
+        for sd in range(20):
+            bars = {x: b.synthetic_day(day, sd * 100 + i, 500) for i, x in enumerate(cfg.symbols)}
+            s.assertEqual(b.run_day(cfg, bars, judge=lambda *a: (False, "")).entries, 0)
+    def test_gate(s):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(b, "MODEL_FILE", Path(d) / "m"):
+            c = b.Config(); s.assertFalse(b.load_ai(c)[1])
+            r = learner.learn(s.lessons(1, .4)); r.update(trained=str(b.now_ist().date()), rules_used=b.rules_id(c))
+            b.MODEL_FILE.write_text(json.dumps(r)); s.assertTrue(b.load_ai(c)[1])
+            s.assertFalse(b.load_ai(b.Config(target1_r=2))[1]); s.assertFalse(b.load_ai(b.Config(ai="off"))[1])
+            r["trained"] = "2025-01-01"; b.MODEL_FILE.write_text(json.dumps(r)); s.assertFalse(b.load_ai(c)[1])
 
 
 class Sim(unittest.TestCase):
