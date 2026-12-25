@@ -18,9 +18,9 @@ The intraday strategy below LOST money on real data (see README.md):
   python intraday_bot.py live                 REAL orders, REAL money
   python intraday_bot.py check                test the broker connection, no orders
 
-Strategy : opening-range breakout + VWAP + volume confirmation, long and short.
-Exits    : stop-loss resting at the exchange, half booked at target 1, stop to
-           breakeven, trailing stop, target 2, timed square-off.
+Strategy : "vwap" (default) follows stocks far from their average price at 11:30,
+           with a stop at the exchange, until 15:00. "breakout" trades the morning
+           range with targets and a trailing stop.
 Emergency: create a file called STOP next to this script, or press Ctrl+C.
            Both square off everything and end the session.
 """
@@ -65,10 +65,21 @@ def hhmm(s: str) -> dtime:
 
 
 # ───────────────────────────── configuration ─────────────────────────────
+LARGE = ("RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "TCS", "AXISBANK", "KOTAKBANK",
+         "LT", "ITC", "BHARTIARTL", "HINDUNILVR", "BAJFINANCE", "MARUTI", "SUNPHARMA", "TITAN",
+         "ULTRACEMCO", "NTPC", "POWERGRID", "TATASTEEL", "JSWSTEEL", "HINDALCO", "ONGC",
+         "COALINDIA", "ADANIPORTS", "WIPRO", "TECHM", "HCLTECH", "DRREDDY", "CIPLA")
+
+
 @dataclass
 class Config:
-    symbols: list = field(default_factory=lambda: [
-        "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"])
+    symbols: list = field(default_factory=lambda: list(LARGE))
+    # "vwap": at 11:30 follow stocks far from their average price, hold to square-off
+    # "breakout": the 9:15-9:30 range breakout
+    strategy: str = "vwap"
+    vwap_time: str = "11:30"
+    vwap_distance_pct: float = 0.8
+    vwap_stop_pct: float = 2.0
     # Nifty + gold strategy
     invest_budget: float = 100000
     invest_weights: dict = field(default_factory=lambda: {"NIFTYBEES": 0.5, "GOLDBEES": 0.5})
@@ -77,11 +88,7 @@ class Config:
     #     "off"  = plain rules only
     ai: str = "auto"
     learn_days: int = 365
-    learn_symbols: list = field(default_factory=lambda: [
-        "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "TCS", "AXISBANK", "KOTAKBANK",
-        "LT", "ITC", "BHARTIARTL", "HINDUNILVR", "BAJFINANCE", "MARUTI", "SUNPHARMA", "TITAN",
-        "ULTRACEMCO", "NTPC", "POWERGRID", "TATASTEEL", "JSWSTEEL", "HINDALCO", "ONGC",
-        "COALINDIA", "ADANIPORTS", "WIPRO", "TECHM", "HCLTECH", "DRREDDY", "CIPLA"])
+    learn_symbols: list = field(default_factory=lambda: list(LARGE))
     broker: str = "upstox"        # upstox or zerodha
     capital: float = 100000        # rupees the bot may use
     # risk
@@ -142,6 +149,13 @@ class Config:
                 and abs(sum(self.invest_weights.values()) - 1) < 1e-6,
             "invest_band must be between 0.01 and 0.5": 0.01 <= self.invest_band <= 0.5,
             "ai must be auto or off": self.ai in ("auto", "off"),
+            "strategy must be vwap or breakout": self.strategy in ("vwap", "breakout"),
+            "vwap_time must be a candle end between 9:30 and last_entry":
+                dtime(9, 30) <= hhmm(self.vwap_time) <= hhmm(self.last_entry)
+                and (hhmm(self.vwap_time).hour * 60 + hhmm(self.vwap_time).minute - 555)
+                % max(self.candle_minutes, 1) == 0,
+            "vwap_distance_pct and vwap_stop_pct must be positive":
+                self.vwap_distance_pct > 0 and 0 < self.vwap_stop_pct <= 5,
             "symbols must not be empty": bool(self.symbols),
             "symbols must be unique": len(set(self.symbols)) == len(self.symbols),
             "capital must be positive": self.capital > 0,
@@ -208,6 +222,8 @@ class Signal:
     side: str
     price: float
     stop_distance: float
+    strength: float = 0.0   # the strongest signals are taken first
+    hold: bool = False      # no targets: keep until the stop or square-off
 
 
 class SymbolData:
@@ -249,6 +265,30 @@ class SymbolData:
         if self.current and now >= self.current.start + timedelta(minutes=self.cfg.candle_minutes):
             self.candles.append(self.current)
             self.current = None
+
+
+def vwap_signal(cfg: Config, symbol: str, cs: list[Candle]) -> Signal | None:
+    """Once a day, on the candle that ends at vwap_time."""
+    if not cs or cs[-1].partial:
+        return None
+    if (cs[-1].start + timedelta(minutes=cfg.candle_minutes)).time() != hhmm(cfg.vwap_time):
+        return None
+    vol = sum(c.volume for c in cs)
+    expected = (cs[-1].start - datetime.combine(cs[-1].start.date(), OPEN)).seconds \
+        // (cfg.candle_minutes * 60) + 1
+    if vol <= 0 or len(cs) != expected or any(c.partial for c in cs):
+        return None         # part of the morning is missing, so the average is unknown
+    vwap = sum((c.high + c.low + c.close) / 3 * c.volume for c in cs) / vol
+    px = cs[-1].close
+    far = (px / vwap - 1) * 100
+    if abs(far) < cfg.vwap_distance_pct or (far < 0 and not cfg.allow_short):
+        return None
+    return Signal(symbol, "BUY" if far > 0 else "SELL", px, px * cfg.vwap_stop_pct / 100,
+                  abs(far), True)
+
+
+def find_signal(cfg, symbol, cs):
+    return (vwap_signal if cfg.strategy == "vwap" else breakout_signal)(cfg, symbol, cs)
 
 
 def breakout_signal(cfg: Config, symbol: str, cs: list[Candle]) -> Signal | None:
@@ -534,6 +574,7 @@ class Position:
     exiting: str = ""       # reason, once an exit has begun
     frozen: bool = False    # order state unknown: hands off, human needed
     pnl: float = 0.0        # net, for the parts already closed
+    hold: bool = False
     size: int = 0           # shares originally filled
 
     def __post_init__(self):
@@ -827,6 +868,8 @@ class Engine:
                 return self.exit(p, price, "stop-loss (chased)")
             return
         p.best = max(p.best, price) if sg > 0 else min(p.best, price)
+        if p.hold:
+            return
         t1, t2 = p.entry + sg * cfg.target1_r * p.risk, p.entry + sg * cfg.target2_r * p.risk
 
         def at(level):      # a backtest bar jumps past the level; fill at the level
@@ -902,7 +945,7 @@ class Engine:
             f = self.broker.execute(s.symbol, s.side, qty, price)
         except OrderUncertain as e:
             p = Position(s.symbol, s.side, qty, price, s.stop_distance,
-                         price - sign * s.stop_distance, price, str(self.clock))
+                         price - sign * s.stop_distance, price, str(self.clock), hold=s.hold)
             self.pos[s.symbol] = p
             return self._freeze(p, e)
         except OrderFailed as e:
@@ -910,7 +953,7 @@ class Engine:
         if not f.qty:
             return log.info("%s: entry did not fill, cancelled", s.symbol)
         p = Position(s.symbol, s.side, f.qty, f.avg, s.stop_distance,
-                     f.avg - sign * s.stop_distance, f.avg, str(self.clock))
+                     f.avg - sign * s.stop_distance, f.avg, str(self.clock), hold=s.hold)
         self.pos[s.symbol] = p
         self.entries += 1
         self.save()
@@ -923,7 +966,8 @@ class Engine:
             return self.exit(p, price, "no stop-loss")
         self.save()
         notify(f"[{self.mode}] {s.side} {p.qty} {s.symbol} @ {p.entry:.2f} | stop {p.stop:.2f} | "
-               f"target {p.entry + sign * cfg.target1_r * p.risk:.2f}", quiet=self.quiet)
+               + ("hold to square-off" if p.hold else
+                  f"target {p.entry + sign * cfg.target1_r * p.risk:.2f}"), quiet=self.quiet)
 
     # clock ---------------------------------------------------------------
     def step(self, now: datetime):
@@ -938,23 +982,26 @@ class Engine:
         if self.day_pnl() <= -self.cfg.capital * self.cfg.max_daily_loss_pct / 100:
             self.halt("daily loss limit")
             self.exit_all("daily loss limit")
+        found = []
         for sym, d in self.data.items():
             d.close_due(now, self.grace)
             if len(d.candles) > self.seen[sym]:
                 self.seen[sym] = len(d.candles)
                 age = now - d.candles[-1].start - timedelta(minutes=self.cfg.candle_minutes)
                 if age <= timedelta(seconds=30):
-                    s = breakout_signal(self.cfg, sym, d.candles)
-                    if s and sym not in self.attempted and self.judge:
-                        take, note = self.judge(s, d.candles)
-                        if not self.halted:
-                            notify(f"[{self.mode}] {sym} {s.side} breakout: {note}", quiet=self.quiet)
-                        if not take:    # learned on the first breakout of a day only
-                            self.attempted.append(sym)
-                            self.save()
-                            continue
-                    if s:
-                        self.enter(s)
+                    s = find_signal(self.cfg, sym, d.candles)
+                    if s and sym not in self.attempted:
+                        found.append(s)
+        for s in sorted(found, key=lambda s: -s.strength):
+            if self.judge:
+                take, note = self.judge(s, self.data[s.symbol].candles)
+                if not self.halted:
+                    notify(f"[{self.mode}] {s.symbol} {s.side} signal: {note}", quiet=self.quiet)
+                if not take:    # the AI learned on the first signal of a day only
+                    self.attempted.append(s.symbol)
+                    self.save()
+                    continue
+            self.enter(s)
 
     clock = datetime.min
     synced = float("-inf")

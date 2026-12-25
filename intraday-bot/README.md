@@ -35,11 +35,30 @@ If it says an order is unclear, look up what really traded in the Upstox app and
 
 # The intraday strategy
 
-This is what the bot runs by default. Setup steps for the PC, server, Telegram and Upstox apply to both.
+The bot has two intraday strategies, set by `"strategy"` in `config.json`. **Both lose money after charges. Use paper mode.**
+
+## Default: 11:30 VWAP strategy (`"vwap"`)
+
+1. At 11:30 it compares 30 large stocks with their average traded price of the morning (VWAP).
+2. It buys those more than 0.8% above it and shorts those more than 0.8% below, strongest first, at most 3 at a time.
+3. A 2% stop rests at the exchange. There are no targets. Everything closes at 15:00.
+
+The rule was chosen on 2015-2019 and checked on 2020 to July 2026. Average result per trade before costs, on 33 large stocks:
+
+| Period | Per trade |
+|---|---|
+| 2015 to Feb 2020 | +0.11% |
+| COVID, Mar 2020 to Jun 2021 | +0.24% |
+| Jul 2021 to 2023 | +0.10% |
+| 2024 to Jul 2026 | +0.00% |
+
+A round trip costs about 0.28% on Rs 25,000 and 0.14% on Rs 1 lakh, slippage included. The full bot on Rs 1 lakh, reset each day, lost about Rs 21,000 a year, with or without COVID. With Rs 5 lakh it made money during COVID and lost about Rs 33,000 a year otherwise.
+
+Setup steps for the PC, server, Telegram and Upstox apply to both.
 
     python intraday_bot.py demo      # try it, no account needed
 
-## Test result: do not trade this with real money
+## Breakout strategy (`"breakout"`): test result
 
 Replayed on real 1-minute NSE prices, January 2022 to October 2026, with slippage and Upstox charges:
 
@@ -61,9 +80,9 @@ Result on 1,684 real trading days, January 2020 to October 2026, each run once c
 
 268 other intraday rules were tested on 33 large stocks: gaps, morning momentum and reversal, relative strength, market direction, VWAP distance, volume surges and "stocks in play" breakouts. Rules were chosen on 2015-2019 and checked on 2020 to July 2026.
 
-None earned enough to cover costs. The steadiest was following stocks that are far from VWAP around noon until 15:10. It earned about 0.05% a trade before costs in 2020-26, while a round trip costs roughly 0.15% to 0.29%.
+None earned enough to cover costs. The steadiest idea became the VWAP strategy above.
 
-## What it does
+## What the breakout strategy does
 
 1. Watches the stocks in `config.json` and marks the 9:15-9:30 high and low.
 2. Buys when a 5-minute candle closes above that high, above VWAP, with normal or better volume. Shorts on the mirror image.

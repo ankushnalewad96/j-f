@@ -57,7 +57,7 @@ T = datetime(2026, 1, 5, 10, 0)
 
 class Live(unittest.TestCase):
     def setUp(s):
-        s.cfg = b.Config(symbols=["X"], entry_timeout_s=0)
+        s.cfg = b.Config(symbols=["X"], entry_timeout_s=0, strategy="breakout")
         s.k = FakeKite(); s.dir = Path(tempfile.mkdtemp()); s.e = s.engine()
     def client(s): return s.k
     def engine(s):
@@ -277,6 +277,28 @@ class InvestLive(unittest.TestCase):
         r, again, k = s.run_once(True); s.assertTrue(r and again); s.assertEqual(len(k.o), 1); s.assertIn(k.net["X"], (98, 99))
 
 
+class Vwap(unittest.TestCase):
+    def day(s, seed, drift):
+        b.TREND, old = drift, b.TREND
+        try: return {f"S{i}": b.synthetic_day(date(2025, 1, 1), seed * 10 + i, 300 + 90 * i) for i in range(6)}
+        finally: b.TREND = old
+    def test_rules(s):
+        n = 0
+        for sd in range(40):
+            bars = s.day(sd, .0002); cfg = b.Config(symbols=list(bars)); e = b.run_day(cfg, bars)
+            s.assertEqual(e.pos, {}); s.assertLessEqual(e.entries, cfg.max_open_positions); n += e.entries
+            for t in e.trades: s.assertTrue(t["time"] == "15:00:00" or t["reason"] == "stop-loss", t)
+            for sym in e.attempted:
+                cs = [c for c in e.data[sym].candles if c.start.time() < b.dtime(11, 30)]
+                v = sum((c.high + c.low + c.close) / 3 * c.volume for c in cs) / sum(c.volume for c in cs)
+                far = cs[-1].close / v - 1; s.assertGreaterEqual(abs(far), .008)
+                s.assertEqual({t["side"] for t in e.trades if t["symbol"] == sym}, {"BUY" if far > 0 else "SELL"})
+        s.assertGreater(n, 20)
+    def test_missing_morning(s):
+        bars = {k: [c for c in v if c.start.time() >= b.dtime(10, 0)] for k, v in s.day(1, .0004).items()}
+        s.assertEqual(b.run_day(b.Config(symbols=list(bars)), bars).entries, 0)
+
+
 class AI(unittest.TestCase):
     def lessons(s, seed, edge, n=250):
         r = random.Random(seed); out = []
@@ -310,7 +332,7 @@ class AI(unittest.TestCase):
 
 class Sim(unittest.TestCase):
     def test_many_days(s):
-        cfg = b.Config()
+        cfg = b.Config(strategy="breakout")
         n = 0
         for d in range(150):
             day = date(2025, 1, 1) + timedelta(days=d)
@@ -321,14 +343,14 @@ class Sim(unittest.TestCase):
             for t in e.trades: s.assertLessEqual(t["time"], "15:00:00")
         s.assertGreater(n, 50)
     def test_no_lookahead(s):
-        cfg = b.Config(); day = date(2025, 1, 1)
+        cfg = b.Config(strategy="breakout"); day = date(2025, 1, 1)
         bars = {x: b.synthetic_day(day, 7 + i, 500) for i, x in enumerate(cfg.symbols)}
         full = b.run_day(cfg, bars).trades
         cut = b.run_day(cfg, {k: v[:200] for k, v in bars.items()}).trades
         end = "12:34:00"
         s.assertEqual([t for t in full if t["time"] < end], [t for t in cut if t["time"] < end])
     def test_late_tick(s):
-        d = b.SymbolData(b.Config()); d.add(T, 1, 1); d.close_due(T + timedelta(minutes=5)); d.add(T + timedelta(minutes=4), 2, 1)
+        d = b.SymbolData(b.Config(strategy="breakout")); d.add(T, 1, 1); d.close_due(T + timedelta(minutes=5)); d.add(T + timedelta(minutes=4), 2, 1)
         s.assertEqual((len(d.candles), d.current, d.candles[0].volume), (1, None, 2))
     def test_charges(s):  # 25,000 buy + sell, by hand: 40 + 1.535 + .05 + 7.485 GST + 6.25 + .75
         c = b.Config(); s.assertAlmostEqual(b.charges(c, "BUY", 100, 250) + b.charges(c, "SELL", 100, 250), 56.07, 2)
