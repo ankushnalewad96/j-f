@@ -1,0 +1,1173 @@
+#!/usr/bin/env python3
+"""
+Autonomous intraday bot for NSE equities (Zerodha Kite Connect).
+
+  python intraday_bot.py demo                 simulated market, no account needed
+  python intraday_bot.py login                daily Kite login
+  python intraday_bot.py fetch --days 60      download 1-minute candles to ./data
+  python intraday_bot.py backtest             run the strategy on ./data/*.csv
+  python intraday_bot.py paper                real live prices, simulated orders
+  python intraday_bot.py live                 REAL orders, REAL money
+
+Strategy : opening-range breakout + VWAP + volume confirmation, long and short.
+Exits    : stop-loss resting at the exchange, half booked at target 1, stop to
+           breakeven, trailing stop, target 2, timed square-off.
+Emergency: create a file called STOP next to this script, or press Ctrl+C.
+           Both square off everything and end the session.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import math
+import os
+import queue
+import random
+import statistics
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from collections import deque
+from dataclasses import asdict, dataclass, field, fields
+from datetime import date, datetime, time as dtime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+IST = ZoneInfo("Asia/Kolkata")
+OPEN, CLOSE = dtime(9, 15), dtime(15, 30)
+log = logging.getLogger("bot")
+
+
+def now_ist() -> datetime:
+    return datetime.now(IST).replace(tzinfo=None)
+
+
+def hhmm(s: str) -> dtime:
+    h, m = s.split(":")
+    return dtime(int(h), int(m))
+
+
+# ───────────────────────────── configuration ─────────────────────────────
+@dataclass
+class Config:
+    symbols: list = field(default_factory=lambda: [
+        "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"])
+    capital: float = 100000        # rupees the bot may use
+    # risk
+    risk_per_trade_pct: float = 0.5   # % of capital lost if a stop is hit
+    max_position_pct: float = 25      # max position value, % of capital
+    max_open_positions: int = 3
+    max_trades_per_day: int = 5
+    max_daily_loss_pct: float = 1.5   # square off and stop for the day
+    allow_short: bool = True
+    # strategy
+    candle_minutes: int = 5
+    opening_range_minutes: int = 15
+    max_opening_range_pct: float = 2.5
+    volume_multiple: float = 1.0      # breakout candle vs today's median
+    min_stop_pct: float = 0.4
+    max_stop_pct: float = 1.5
+    max_chase_pct: float = 0.3        # skip if price already ran away
+    # exits, in multiples of initial risk (R)
+    target1_r: float = 1.5
+    book_fraction: float = 0.5
+    target2_r: float = 3.0
+    trail_r: float = 1.0
+    trail_step_r: float = 0.25
+    # clock (IST)
+    last_entry: str = "14:00"
+    square_off: str = "15:10"
+    # execution
+    limit_buffer_pct: float = 0.15    # marketable-limit offset
+    sl_limit_buffer_pct: float = 0.5  # gap between SL trigger and limit
+    entry_timeout_s: float = 8
+    stale_data_s: float = 15
+    slippage_pct: float = 0.03        # simulated modes only
+    # charges for NSE intraday equity; check your broker's current list
+    brokerage_pct: float = 0.03
+    brokerage_cap: float = 20
+    stt_sell_pct: float = 0.025
+    exchange_pct: float = 0.00322
+    sebi_pct: float = 0.0001
+    stamp_buy_pct: float = 0.003
+    gst_pct: float = 18
+
+    @classmethod
+    def load(cls, path: Path) -> "Config":
+        raw = json.loads(path.read_text()) if path.exists() else {}
+        unknown = set(raw) - {f.name for f in fields(cls)}
+        if unknown:
+            raise SystemExit(f"Unknown setting in {path.name}: {', '.join(sorted(unknown))}")
+        cfg = cls(**raw)
+        cfg.validate()
+        return cfg
+
+    def validate(self):
+        checks = {
+            "symbols must not be empty": bool(self.symbols),
+            "symbols must be unique": len(set(self.symbols)) == len(self.symbols),
+            "capital must be positive": self.capital > 0,
+            "risk_per_trade_pct must be between 0 and 2": 0 < self.risk_per_trade_pct <= 2,
+            "max_daily_loss_pct must be between 0 and 10": 0 < self.max_daily_loss_pct <= 10,
+            "max_position_pct must be between 0 and 100": 0 < self.max_position_pct <= 100,
+            "book_fraction must be between 0 and 1": 0 < self.book_fraction <= 1,
+            "target2_r must be above target1_r": self.target2_r > self.target1_r > 0,
+            "trail_r and trail_step_r must be positive": self.trail_r > 0 and self.trail_step_r > 0,
+            "min_stop_pct must not exceed max_stop_pct": 0 < self.min_stop_pct <= self.max_stop_pct,
+            "opening range must be a multiple of the candle length":
+                self.candle_minutes > 0 and self.opening_range_minutes > 0
+                and self.opening_range_minutes % self.candle_minutes == 0,
+            "times must satisfy last_entry < square_off <= 15:15":
+                hhmm(self.last_entry) < hhmm(self.square_off) <= dtime(15, 15),
+        }
+        bad = [msg for msg, ok in checks.items() if not ok]
+        if bad:
+            raise SystemExit("Config problem: " + "; ".join(bad))
+
+
+def charges(cfg: Config, side: str, qty: int, price: float) -> float:
+    """Charges for one executed order."""
+    v = qty * price
+    brokerage = min(cfg.brokerage_cap, v * cfg.brokerage_pct / 100)
+    exch, sebi = v * cfg.exchange_pct / 100, v * cfg.sebi_pct / 100
+    tax = v * (cfg.stt_sell_pct if side == "SELL" else cfg.stamp_buy_pct) / 100
+    return brokerage + exch + sebi + tax + (brokerage + exch + sebi) * cfg.gst_pct / 100
+
+
+# ───────────────────────────── notifications ─────────────────────────────
+def notify(msg: str, level=logging.INFO, quiet=False):
+    """Log, and send to Telegram when TELEGRAM_TOKEN / TELEGRAM_CHAT_ID are set."""
+    log.log(logging.DEBUG if quiet else level, msg)
+    token, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if quiet or not token or not chat:
+        return
+
+    def send():
+        try:
+            data = urllib.parse.urlencode({"chat_id": chat, "text": msg}).encode()
+            urllib.request.urlopen(
+                f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=10).close()
+        except Exception as e:  # never log the URL: it holds the token
+            log.warning("Telegram message failed (%s)", type(e).__name__)
+    threading.Thread(target=send).start()
+
+
+# ───────────────────────────── strategy ─────────────────────────────
+@dataclass
+class Candle:
+    start: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0
+    partial: bool = False   # bot started midway through this candle
+
+
+@dataclass
+class Signal:
+    symbol: str
+    side: str
+    price: float
+    stop_distance: float
+
+
+class SymbolData:
+    """Builds today's candles for one symbol."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.candles: list[Candle] = []
+        self.current: Candle | None = None
+        self.last_price = 0.0
+        self.last_time: datetime | None = None
+
+    def bucket(self, ts: datetime) -> datetime:
+        base = datetime.combine(ts.date(), OPEN)
+        n = int((ts - base).total_seconds() // (self.cfg.candle_minutes * 60))
+        return base + timedelta(minutes=n * self.cfg.candle_minutes)
+
+    def add(self, ts: datetime, price: float, volume: float = 0):
+        self.last_price, self.last_time = price, ts
+        b = self.bucket(ts)
+        c = self.current
+        if c is None and self.candles and b <= self.candles[-1].start:
+            self.candles[-1].volume += volume   # tick arrived after its candle closed
+            return
+        if c is None or b > c.start:
+            if c:
+                self.candles.append(c)
+            first = c is None and not self.candles
+            late = first and (ts - b).total_seconds() > 20
+            resumed = c is None and self.candles and b > self.candles[-1].start \
+                and (ts - b).total_seconds() > 20
+            self.current = Candle(b, price, price, price, price, volume, bool(late or resumed))
+        else:   # a slightly late tick is folded into the current candle
+            c.high, c.low = max(c.high, price), min(c.low, price)
+            c.close, c.volume = price, c.volume + volume
+
+    def close_due(self, now: datetime, grace: float = 0):
+        now -= timedelta(seconds=grace)
+        if self.current and now >= self.current.start + timedelta(minutes=self.cfg.candle_minutes):
+            self.candles.append(self.current)
+            self.current = None
+
+
+def breakout_signal(cfg: Config, symbol: str, cs: list[Candle]) -> Signal | None:
+    """Evaluated once, on each completed candle. Uses only completed candles."""
+    n = cfg.opening_range_minutes // cfg.candle_minutes
+    if len(cs) <= n or cs[-1].partial:
+        return None
+    rng = cs[:n]
+    base = datetime.combine(cs[-1].start.date(), OPEN)
+    if any(c.partial or c.start != base + timedelta(minutes=i * cfg.candle_minutes)
+           for i, c in enumerate(rng)):
+        return None   # opening range is incomplete, so today's levels are unknown
+    hi, lo = max(c.high for c in rng), min(c.low for c in rng)
+    last, prev = cs[-1], cs[-2]
+    px = last.close
+    if (hi - lo) / px * 100 > cfg.max_opening_range_pct:
+        return None
+    vol = sum(c.volume for c in cs)
+    if vol <= 0:
+        return None
+    vwap = sum((c.high + c.low + c.close) / 3 * c.volume for c in cs) / vol
+    if last.volume < cfg.volume_multiple * statistics.median(c.volume for c in cs[:-1]):
+        return None
+    if prev.close <= hi < px and px > vwap:
+        side = "BUY"
+    elif cfg.allow_short and prev.close >= lo > px and px < vwap:
+        side = "SELL"
+    else:
+        return None
+    atr = statistics.fmean(c.high - c.low for c in cs[-14:])
+    dist = max(abs(px - (hi + lo) / 2), atr)
+    dist = min(max(dist, px * cfg.min_stop_pct / 100), px * cfg.max_stop_pct / 100)
+    return Signal(symbol, side, px, dist)
+
+
+# ───────────────────────────── brokers ─────────────────────────────
+class OrderFailed(Exception):
+    """The order definitely did not go through."""
+
+
+class OrderUncertain(Exception):
+    """We cannot tell what happened. Never send another order on this."""
+
+
+@dataclass
+class Fill:
+    qty: int = 0
+    avg: float = 0.0
+    done: bool = True      # order can no longer fill
+
+
+def opposite(side):
+    return "SELL" if side == "BUY" else "BUY"
+
+
+def round_tick(price: float, tick: float, up: bool) -> float:
+    n = price / tick
+    n = math.ceil(n - 1e-9) if up else math.floor(n + 1e-9)
+    return round(n * tick, 2)
+
+
+class PaperBroker:
+    simulated = True
+
+    def __init__(self, cfg: Config):
+        self.cfg, self.sl, self.intrabar = cfg, {}, False
+
+    def _slip(self, side, price):
+        s = price * self.cfg.slippage_pct / 100
+        return price + s if side == "BUY" else price - s
+
+    def execute(self, symbol, side, qty, price, urgent=0) -> Fill:
+        return Fill(qty, self._slip(side, price))
+
+    def place_stop(self, symbol, side, qty, trigger) -> str:
+        oid = uuid.uuid4().hex[:10]
+        self.sl[oid] = dict(symbol=symbol, side=side, qty=qty, trigger=trigger, fill=None)
+        return oid
+
+    def modify_stop(self, oid, qty, trigger):
+        self.sl[oid].update(qty=qty, trigger=trigger)
+
+    def cancel_stop(self, oid) -> Fill:
+        o = self.sl.pop(oid, None)
+        return (o and o["fill"]) or Fill()
+
+    def on_price(self, symbol, price):
+        for o in self.sl.values():
+            if o["symbol"] != symbol or o["fill"]:
+                continue
+            hit = price <= o["trigger"] if o["side"] == "SELL" else price >= o["trigger"]
+            if hit:     # inside a backtest bar the stop level traded; on a gap it did not
+                base = o["trigger"] if self.intrabar else price
+                o["fill"] = Fill(o["qty"], self._slip(o["side"], base))
+
+    def stop_status(self, oid) -> Fill:
+        return self.sl[oid]["fill"] or Fill(done=False)
+
+    def restore_stop(self, pos):
+        self.sl[pos.sl_id] = dict(symbol=pos.symbol, side=opposite(pos.side),
+                                  qty=pos.qty, trigger=pos.stop, fill=None)
+
+
+class LiveBroker:
+    """Zerodha Kite. Uses only LIMIT and SL (stop-limit) orders, product MIS."""
+    simulated = False
+    FINAL = ("COMPLETE", "REJECTED", "CANCELLED")
+
+    def __init__(self, kite, cfg: Config, ticks: dict, sleep=time.sleep):
+        self.k, self.cfg, self.ticks, self.sleep = kite, cfg, ticks, sleep
+        self.sent = deque(maxlen=5)
+
+    def _throttle(self):    # at most 5 order requests a second; the legal cap is 10
+        if len(self.sent) == 5:
+            wait = 1.05 - (time.monotonic() - self.sent[0])
+            if wait > 0:
+                time.sleep(wait)
+        self.sent.append(time.monotonic())
+
+    def _place(self, **kw) -> str:
+        tag = "ib" + uuid.uuid4().hex[:16]
+        self._throttle()
+        try:
+            return self.k.place_order(variety="regular", exchange="NSE", product="MIS",
+                                      validity="DAY", tag=tag, **kw)
+        except Exception as e:
+            if type(e).__name__ in ("InputException", "TokenException",
+                                    "PermissionException", "MarginException"):
+                raise OrderFailed(str(e)) from e
+            # A timeout can hide a successful order, so look for our tag first.
+            clean = 0
+            for _ in range(8):
+                self.sleep(1)
+                try:
+                    for o in self.k.orders() or []:
+                        if o.get("tag") == tag:
+                            return o["order_id"]
+                    clean += 1
+                except Exception:
+                    continue
+                if clean >= 3:
+                    raise OrderFailed(str(e)) from e
+            raise OrderUncertain(f"order {tag}: {e}") from e
+
+    def _state(self, oid) -> dict:
+        return self.k.order_history(oid)[-1]
+
+    @staticmethod
+    def _fill(o) -> Fill:
+        return Fill(int(o.get("filled_quantity") or 0), float(o.get("average_price") or 0),
+                    o["status"] in LiveBroker.FINAL)
+
+    def _wait(self, oid, seconds) -> dict | None:
+        """Poll until the order is final. None means still working or unreachable."""
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                o = self._state(oid)
+                if o["status"] in self.FINAL:
+                    return o
+            except Exception as e:
+                log.warning("order status check failed: %s", e)
+            if time.monotonic() >= end:
+                return None
+            self.sleep(0.4)
+
+    def _cancel(self, oid) -> dict:
+        for _ in range(5):
+            self._throttle()
+            try:
+                self.k.cancel_order(variety="regular", order_id=oid)
+            except Exception as e:      # often: it has just filled
+                log.info("cancel %s: %s", oid, e)
+            o = self._wait(oid, 4)
+            if o:
+                return o
+        raise OrderUncertain(f"order {oid} could not be cancelled or confirmed")
+
+    def execute(self, symbol, side, qty, price, urgent=0) -> Fill:
+        """Marketable limit order. Returns what actually filled."""
+        off = price * self.cfg.limit_buffer_pct * (1 + urgent) / 100
+        buy = side == "BUY"
+        limit = round_tick(price + off if buy else price - off, self.ticks[symbol], buy)
+        oid = self._place(tradingsymbol=symbol, transaction_type=side, quantity=qty,
+                          order_type="LIMIT", price=limit)
+        o = self._wait(oid, self.cfg.entry_timeout_s) or self._cancel(oid)
+        f = self._fill(o)
+        if o["status"] == "REJECTED" and not f.qty:
+            raise OrderFailed(o.get("status_message") or "rejected")
+        return f
+
+    def _sl_prices(self, symbol, side, trigger):
+        t = self.ticks[symbol]
+        buy = side == "BUY"
+        trig = round_tick(trigger, t, buy)
+        off = trig * self.cfg.sl_limit_buffer_pct / 100
+        return trig, round_tick(trig + off if buy else trig - off, t, buy)
+
+    def place_stop(self, symbol, side, qty, trigger) -> str:
+        trig, limit = self._sl_prices(symbol, side, trigger)
+        oid = self._place(tradingsymbol=symbol, transaction_type=side, quantity=qty,
+                          order_type="SL", price=limit, trigger_price=trig)
+        for _ in range(15):     # accepted by the exchange, or refused?
+            try:
+                o = self._state(oid)
+                if o["status"] in ("TRIGGER PENDING", "OPEN", "COMPLETE"):
+                    return oid
+                if o["status"] in ("REJECTED", "CANCELLED"):
+                    raise OrderFailed(o.get("status_message") or o["status"])
+            except OrderFailed:
+                raise
+            except Exception as e:
+                log.warning("stop status check failed: %s", e)
+            self.sleep(0.4)
+        self._cancel(oid)       # raises OrderUncertain if even that is unclear
+        raise OrderFailed("stop order was not confirmed in time")
+
+    def modify_stop(self, oid, qty, trigger):
+        o = self._state(oid)
+        if o["status"] != "TRIGGER PENDING":
+            raise OrderFailed(f"stop is {o['status']}")
+        trig, limit = self._sl_prices(o["tradingsymbol"], o["transaction_type"], trigger)
+        self._throttle()
+        try:
+            self.k.modify_order(variety="regular", order_id=oid, quantity=qty,
+                                order_type="SL", price=limit, trigger_price=trig)
+        except Exception as e:
+            log.warning("modify stop %s: %s", oid, e)
+        for _ in range(10):
+            try:
+                o = self._state(oid)
+                if o["status"] in self.FINAL + ("OPEN",):
+                    raise OrderFailed(f"stop is {o['status']}")
+                if (o["status"] == "TRIGGER PENDING" and int(o["quantity"]) == qty
+                        and abs(float(o["trigger_price"]) - trig) < 1e-6):
+                    return
+            except OrderFailed:
+                raise
+            except Exception as e:
+                log.warning("stop status check failed: %s", e)
+            self.sleep(0.3)
+        raise OrderFailed("stop change was not confirmed")
+
+    def cancel_stop(self, oid) -> Fill:
+        o = self._state(oid)
+        return self._fill(o if o["status"] in self.FINAL else self._cancel(oid))
+
+    def stop_status(self, oid) -> Fill:
+        return self._fill(self._state(oid))
+
+    def on_price(self, symbol, price):
+        pass
+
+    def restore_stop(self, pos):
+        pass
+
+    def cancel_strays(self, known: set):
+        """Cancel leftover working orders that this bot placed and lost track of."""
+        for o in self.k.orders() or []:
+            if (str(o.get("tag") or "").startswith("ib") and o["status"] not in self.FINAL
+                    and o["order_id"] not in known):
+                self._cancel(o["order_id"])
+
+    def net_positions(self) -> dict:
+        return {p["tradingsymbol"]: int(p["quantity"]) for p in self.k.positions()["net"]
+                if p["product"] == "MIS" and p["exchange"] == "NSE" and int(p["quantity"])}
+
+
+# ───────────────────────────── engine ─────────────────────────────
+@dataclass
+class Position:
+    symbol: str
+    side: str
+    qty: int                # still open
+    entry: float
+    risk: float             # initial stop distance per share (1R)
+    stop: float
+    best: float
+    opened: str
+    sl_id: str | None = None
+    booked: bool = False
+    exiting: str = ""       # reason, once an exit has begun
+    frozen: bool = False    # order state unknown: hands off, human needed
+    pnl: float = 0.0        # net, for the parts already closed
+
+    @property
+    def sign(self):
+        return 1 if self.side == "BUY" else -1
+
+
+class Engine:
+    def __init__(self, cfg: Config, broker, folder: Path | None, mode: str, quiet=False):
+        self.cfg, self.broker, self.mode, self.quiet = cfg, broker, mode, quiet
+        self.folder = folder            # None: keep nothing on disk
+        self.data = {s: SymbolData(cfg) for s in cfg.symbols}
+        self.seen = {s: 0 for s in cfg.symbols}
+        self.pos: dict[str, Position] = {}
+        self.realised = 0.0
+        self.trades: list[dict] = []
+        self.attempted: list[str] = []
+        self.entries = 0
+        self.halted = ""
+        self.day: date | None = None
+        self.sl_checked: dict[str, float] = {}
+
+    # persistence ---------------------------------------------------------
+    @property
+    def state_file(self):
+        return self.folder / f"state_{self.mode}.json"
+
+    def save(self):
+        if not self.folder:
+            return
+        s = dict(day=str(self.day), realised=self.realised, entries=self.entries,
+                 attempted=self.attempted, halted=self.halted, trades=self.trades,
+                 positions=[asdict(p) for p in self.pos.values()])
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(s, indent=1))
+        os.replace(tmp, self.state_file)
+
+    def restore(self, today: date):
+        """Pick up today's session after a restart, and check it against the broker."""
+        self.day = today
+        if self.folder and self.state_file.exists():
+            s = json.loads(self.state_file.read_text())
+            if s["day"] == str(today):
+                self.realised, self.entries = s["realised"], s["entries"]
+                self.attempted, self.halted = s["attempted"], s["halted"]
+                self.trades = s["trades"]
+                if self.halted in ("Ctrl+C", "STOP file"):
+                    self.halted = ""
+                for p in s["positions"]:
+                    pos = Position(**p)
+                    if pos.symbol not in self.data:
+                        raise SystemExit(f"{pos.symbol} is open but missing from config symbols.")
+                    self.pos[pos.symbol] = pos
+                    if pos.sl_id:
+                        self.broker.restore_stop(pos)
+                notify(f"Restarted: {len(self.pos)} open, day P&L ₹{self.realised:.0f}",
+                       quiet=self.quiet)
+            elif s["positions"] and self.mode == "live":
+                raise SystemExit("The saved state shows open positions from an earlier day. "
+                                 "Check them in Kite, then delete " + self.state_file.name)
+        if self.broker.simulated:
+            return
+        for p in list(self.pos.values()):       # stops that filled while we were away
+            if p.sl_id and not p.frozen:
+                self._check_stop(p, force=True)
+        self.broker.cancel_strays({p.sl_id for p in self.pos.values()})
+        held = self.broker.net_positions()
+        for p in list(self.pos.values()):       # adopt what an unclear order really did
+            if p.frozen:
+                n = held.get(p.symbol, 0) * p.sign
+                if n > 0:
+                    p.qty = n
+                elif n == 0:
+                    self.pos.pop(p.symbol)
+        ours = {p.symbol: p.sign * p.qty for p in self.pos.values()}
+        diff = [f"{s}: broker {held.get(s, 0)}, bot {ours.get(s, 0)}"
+                for s in self.cfg.symbols if held.get(s, 0) != ours.get(s, 0)]
+        if diff:
+            raise SystemExit("Positions do not match your broker, so the bot will not start. "
+                             "These may have NO stop-loss. Fix them in Kite first:\n  "
+                             + "\n  ".join(diff))
+        for p in self.pos.values():
+            p.frozen = False
+            if not p.sl_id:
+                p.exiting = p.exiting or "restart without stop"
+
+    # accounting ----------------------------------------------------------
+    def _book(self, p: Position, qty: int, price: float, reason: str):
+        if qty <= 0:
+            return
+        gross = p.sign * (price - p.entry) * qty
+        cost = (charges(self.cfg, opposite(p.side), qty, price)
+                + charges(self.cfg, p.side, qty, p.entry))
+        net = gross - cost
+        p.qty -= qty
+        p.pnl += net
+        self.realised += net
+        t = dict(date=str(self.day), time=self.clock.strftime("%H:%M:%S"), symbol=p.symbol,
+                 side=p.side, qty=qty, entry=round(p.entry, 2), exit=round(price, 2),
+                 charges=round(cost, 2), net=round(net, 2), reason=reason)
+        self.trades.append(t)
+        if self.folder:
+            f = self.folder / f"trades_{self.mode}.csv"
+            new = not f.exists()
+            with f.open("a", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(t))
+                if new:
+                    w.writeheader()
+                w.writerow(t)
+        notify(f"[{self.mode}] {p.symbol} closed {qty} @ {price:.2f} ({reason}) "
+               f"net ₹{net:+.0f} | day ₹{self.realised:+.0f}", quiet=self.quiet)
+        if p.qty <= 0:
+            self.pos.pop(p.symbol, None)
+        self.save()
+
+    def day_pnl(self) -> float:
+        u = 0.0
+        for p in self.pos.values():
+            px = self.data[p.symbol].last_price or p.entry
+            u += p.sign * (px - p.entry) * p.qty
+        return self.realised + u
+
+    def halt(self, why: str):
+        if not self.halted:
+            self.halted = why
+            notify(f"[{self.mode}] No more entries today: {why}", logging.WARNING, self.quiet)
+            self.save()
+
+    def _freeze(self, p: Position, e: Exception):
+        p.frozen = True
+        self.halt("order state unknown")
+        notify(f"URGENT {p.symbol}: order state unknown ({e}). The bot will not touch it. "
+               f"Open Kite and check the position and its orders now.", logging.CRITICAL,
+               self.quiet)
+        self.save()
+
+    # exits ---------------------------------------------------------------
+    def exit(self, p: Position, price: float, reason: str):
+        """Cancel the stop, confirm it is dead, then close whatever is left."""
+        if p.frozen:
+            return
+        p.exiting = p.exiting or reason
+        self.save()
+        try:
+            if p.sl_id:
+                try:
+                    f = self.broker.cancel_stop(p.sl_id)
+                except OrderUncertain as e:     # cancelling again later is safe
+                    raise RuntimeError(e) from e
+                p.sl_id = None
+                self._book(p, min(f.qty, p.qty), f.avg, "stop-loss")
+            for attempt in range(4):
+                if p.qty <= 0:
+                    return
+                f = self.broker.execute(p.symbol, opposite(p.side), p.qty, price, urgent=attempt)
+                self._book(p, f.qty, f.avg, p.exiting)
+        except OrderUncertain as e:
+            return self._freeze(p, e)
+        except OrderFailed as e:
+            notify(f"{p.symbol}: exit order refused ({e}); retrying", logging.ERROR, self.quiet)
+        except Exception as e:
+            notify(f"{p.symbol}: exit interrupted ({e}); retrying", logging.ERROR, self.quiet)
+        if p.qty > 0:
+            self.save()
+
+    def exit_all(self, reason: str):
+        for p in list(self.pos.values()):
+            self.exit(p, self.data[p.symbol].last_price or p.entry, reason)
+
+    def _check_stop(self, p: Position, force=False) -> bool:
+        """True if the position was closed, or is being closed, by its stop."""
+        if not self.broker.simulated and not force:
+            if time.monotonic() - self.sl_checked.get(p.symbol, 0) < 1:
+                return False
+        self.sl_checked[p.symbol] = time.monotonic()
+        f = self.broker.stop_status(p.sl_id)
+        if f.done:
+            p.sl_id = None
+            reason = "trailing stop" if p.booked else "stop-loss"
+            if f.qty:
+                self._book(p, min(f.qty, p.qty), f.avg, reason)
+            if p.qty > 0:       # stop was cancelled or rejected outside the bot
+                p.exiting = "stop order missing"
+                return False
+            return True
+        return False
+
+    def manage(self, symbol: str, price: float):
+        """Called with every new price of a symbol that has a position."""
+        self.broker.on_price(symbol, price)
+        p = self.pos.get(symbol)
+        if not p or p.frozen:
+            return
+        if p.exiting:
+            return self.exit(p, price, p.exiting)
+        if self._check_stop(p):
+            return
+        if p.exiting:
+            return self.exit(p, price, p.exiting)
+        cfg, sg = self.cfg, p.sign
+        # The exchange stop is a stop-LIMIT: in a fast move it can trigger, not fill.
+        if sg * (p.stop - price) > p.stop * cfg.sl_limit_buffer_pct / 200:
+            if not self.broker.simulated and not self._check_stop(p, force=True):
+                return self.exit(p, price, "stop-loss (chased)")
+            return
+        p.best = max(p.best, price) if sg > 0 else min(p.best, price)
+        t1, t2 = p.entry + sg * cfg.target1_r * p.risk, p.entry + sg * cfg.target2_r * p.risk
+
+        def at(level):      # a backtest bar jumps past the level; fill at the level
+            return level if self.broker.simulated and self.broker.intrabar else price
+
+        if not p.booked and sg * (price - t1) >= 0:
+            part = int(p.qty * cfg.book_fraction)
+            if part < 1 or part >= p.qty:
+                return self.exit(p, at(t1), "target 1")
+            self._book_part(p, part, at(t1))
+            if symbol not in self.pos or p.exiting or p.frozen:
+                return
+        if p.booked and sg * (price - t2) >= 0:
+            return self.exit(p, at(t2), "target 2")
+        if p.booked:
+            trail = p.best - sg * cfg.trail_r * p.risk
+            if sg * (trail - p.stop) >= cfg.trail_step_r * p.risk:
+                self._move_stop(p, p.qty, trail)
+
+    def _move_stop(self, p, qty, trigger) -> bool:
+        try:
+            self.broker.modify_stop(p.sl_id, qty, trigger)
+            p.stop = trigger
+            self.save()
+            return True
+        except Exception as e:
+            log.warning("%s: stop not moved (%s)", p.symbol, e)
+            return False
+
+    def _book_part(self, p: Position, part: int, price: float):
+        # Shrink the stop BEFORE selling, so both can never fill for more than we hold.
+        p.booked = True
+        keep = p.qty - part
+        if not self._move_stop(p, keep, p.entry):
+            return self.exit(p, price, "target 1")
+        try:
+            f = self.broker.execute(p.symbol, opposite(p.side), part, price)
+        except OrderUncertain as e:
+            return self._freeze(p, e)
+        except Exception as e:
+            log.warning("%s: partial booking failed (%s)", p.symbol, e)
+            f = Fill()
+        self._book(p, f.qty, f.avg, "target 1")
+        if p.qty > keep and not self._move_stop(p, p.qty, p.stop):
+            self.exit(p, price, "target 1")
+
+    # entries -------------------------------------------------------------
+    def enter(self, s: Signal):
+        cfg = self.cfg
+        t = self.clock.time()
+        if (self.halted or s.symbol in self.attempted or t > hhmm(cfg.last_entry)
+                or len(self.pos) >= cfg.max_open_positions
+                or self.entries >= cfg.max_trades_per_day):
+            return
+        price = self.data[s.symbol].last_price
+        if abs(price - s.price) / s.price * 100 > cfg.max_chase_pct:
+            return log.info("%s: price moved too far from the signal, skipped", s.symbol)
+        used = sum(p.qty * p.entry for p in self.pos.values())
+        qty = int(min(cfg.capital * cfg.risk_per_trade_pct / 100 / s.stop_distance,
+                      cfg.capital * cfg.max_position_pct / 100 / price,
+                      (cfg.capital - used) / price))
+        if qty < 1:
+            return log.info("%s: too expensive for the risk limits, skipped", s.symbol)
+        self.attempted.append(s.symbol)     # one try per symbol per day
+        self.save()
+        sign = 1 if s.side == "BUY" else -1
+        try:
+            f = self.broker.execute(s.symbol, s.side, qty, price)
+        except OrderUncertain as e:
+            p = Position(s.symbol, s.side, qty, price, s.stop_distance,
+                         price - sign * s.stop_distance, price, str(self.clock))
+            self.pos[s.symbol] = p
+            return self._freeze(p, e)
+        except OrderFailed as e:
+            return notify(f"{s.symbol}: entry refused ({e})", logging.WARNING, self.quiet)
+        if not f.qty:
+            return log.info("%s: entry did not fill, cancelled", s.symbol)
+        p = Position(s.symbol, s.side, f.qty, f.avg, s.stop_distance,
+                     f.avg - sign * s.stop_distance, f.avg, str(self.clock))
+        self.pos[s.symbol] = p
+        self.entries += 1
+        self.save()
+        try:
+            p.sl_id = self.broker.place_stop(s.symbol, opposite(s.side), p.qty, p.stop)
+        except OrderUncertain as e:
+            return self._freeze(p, e)
+        except Exception as e:
+            notify(f"{s.symbol}: stop-loss refused ({e}), closing now", logging.ERROR, self.quiet)
+            return self.exit(p, price, "no stop-loss")
+        self.save()
+        notify(f"[{self.mode}] {s.side} {p.qty} {s.symbol} @ {p.entry:.2f} | stop {p.stop:.2f} | "
+               f"target {p.entry + sign * cfg.target1_r * p.risk:.2f}", quiet=self.quiet)
+
+    # clock ---------------------------------------------------------------
+    def step(self, now: datetime):
+        """Close due candles, act on signals, enforce the day's limits."""
+        self.clock = now
+        if now.time() >= hhmm(self.cfg.square_off):
+            self.halt("square-off time")
+            self.exit_all("square-off")
+            return
+        if self.day_pnl() <= -self.cfg.capital * self.cfg.max_daily_loss_pct / 100:
+            self.halt("daily loss limit")
+            self.exit_all("daily loss limit")
+        for sym, d in self.data.items():
+            d.close_due(now, self.grace)
+            if len(d.candles) > self.seen[sym]:
+                self.seen[sym] = len(d.candles)
+                age = now - d.candles[-1].start - timedelta(minutes=self.cfg.candle_minutes)
+                if age <= timedelta(seconds=30):
+                    s = breakout_signal(self.cfg, sym, d.candles)
+                    if s:
+                        self.enter(s)
+
+    clock = datetime.min
+    grace = 0.0     # seconds to wait for late ticks before closing a candle
+
+
+# ───────────────────────────── backtest and demo ─────────────────────────────
+TREND = 0.00012
+
+
+def synthetic_day(day: date, seed: int, price: float) -> list[Candle]:
+    """Random walk with hourly trends built in, which flatters a breakout strategy.
+    NOT real market data."""
+    r = random.Random(seed)
+    out, drift = [], 0.0
+    t0 = datetime.combine(day, OPEN)
+    for i in range(375):
+        if i % 60 == 0:
+            drift = r.gauss(0, TREND)
+        path = [price]
+        for _ in range(6):
+            path.append(path[-1] * (1 + drift / 6 + r.gauss(0, 0.00025)))
+        price = path[-1]
+        vol = r.uniform(0.6, 1.4) * 10000 * (1 + 8 * abs(path[-1] / path[0] - 1) * 100)
+        out.append(Candle(t0 + timedelta(minutes=i), path[0], max(path), min(path), price, vol))
+    return out
+
+
+def run_day(cfg, bars: dict, broker=None, folder=None, mode="backtest", quiet=True, delay=0.0):
+    """Replay one day of 1-minute bars through the same engine used live."""
+    eng = Engine(cfg, broker or PaperBroker(cfg), folder, mode, quiet)
+    times = sorted({c.start for cs in bars.values() for c in cs})
+    index = {s: {c.start: c for c in cs} for s, cs in bars.items()}
+    eng.day, eng.clock = times[0].date(), times[0]
+    for ts in times:
+        eng.clock = ts
+        for sym, idx in index.items():
+            c = idx.get(ts)
+            if not c:
+                continue
+            p = eng.pos.get(sym)
+            # Order inside a minute is unknown: assume the bad extreme comes first.
+            mid = (c.high, c.low) if p and p.side == "SELL" else (c.low, c.high)
+            for i, px in enumerate((c.open, *mid, c.close)):
+                eng.broker.intrabar = i > 0
+                eng.data[sym].add(ts, px, c.volume if i == 3 else 0)
+                if sym in eng.pos:
+                    eng.manage(sym, px)
+        eng.broker.intrabar = False
+        eng.step(ts + timedelta(minutes=1))
+        if delay:
+            time.sleep(delay)
+    if eng.pos:     # data ended early
+        eng.exit_all("end of data")
+    return eng
+
+
+def load_csvs(folder: Path, symbols) -> dict:
+    """{day: {symbol: [Candle]}} from data/SYMBOL.csv with date,open,high,low,close,volume."""
+    days: dict = {}
+    for s in symbols:
+        f = folder / f"{s}.csv"
+        if not f.exists():
+            log.warning("no data for %s", s)
+            continue
+        with f.open() as fh:
+            for r in csv.DictReader(fh):
+                ts = datetime.fromisoformat(r["date"])
+                if ts.tzinfo:
+                    ts = ts.astimezone(IST).replace(tzinfo=None)
+                if OPEN <= ts.time() < CLOSE:
+                    c = Candle(ts, *(float(r[k]) for k in ("open", "high", "low", "close", "volume")))
+                    days.setdefault(ts.date(), {}).setdefault(s, []).append(c)
+    return dict(sorted(days.items()))
+
+
+def report(trades: list, day_pnls: list, capital: float):
+    trips: dict = {}
+    for t in trades:
+        k = (t["date"], t["symbol"])
+        trips[k] = trips.get(k, 0) + t["net"]
+    nets = list(trips.values())
+    wins, losses = [n for n in nets if n > 0], [n for n in nets if n <= 0]
+    eq = peak = dd = 0.0
+    for d in day_pnls:
+        eq += d
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+    pf = f"{sum(wins) / -sum(losses):.2f}" if losses and sum(losses) else "n/a"
+    print(f"\nDays {len(day_pnls)} | trades {len(nets)} | "
+          f"wins {len(wins) / len(nets) * 100 if nets else 0:.0f}% | profit factor {pf}")
+    print(f"Net P&L ₹{sum(nets):,.0f} ({sum(nets) / capital * 100:+.2f}% of capital) after "
+          f"₹{sum(t['charges'] for t in trades):,.0f} charges | max drawdown ₹{dd:,.0f}")
+
+
+def cmd_demo(cfg, args):
+    print("DEMO: made-up prices with trends built in, so it often shows a profit.\n"
+          "The result says nothing about real returns.\n")
+    seed = args.seed if args.seed is not None else random.randrange(10**6)
+    day = now_ist().date()
+    bars = {s: synthetic_day(day, seed * 100 + i, 400 + 350 * i)
+            for i, s in enumerate(cfg.symbols)}
+    eng = run_day(cfg, bars, mode="demo", quiet=False, delay=args.delay)
+    report(eng.trades, [eng.realised], cfg.capital)
+
+
+def cmd_backtest(cfg, args):
+    days = load_csvs(HERE / "data", cfg.symbols)
+    if not days:
+        raise SystemExit("No CSV files in ./data. Run: python intraday_bot.py fetch --days 60")
+    log.setLevel(logging.ERROR)
+    trades, pnls = [], []
+    for bars in days.values():
+        e = run_day(cfg, bars)
+        trades += e.trades
+        pnls.append(e.realised)
+    report(trades, pnls, cfg.capital)
+    if trades:
+        with (HERE / "backtest_trades.csv").open("w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(trades[0]))
+            w.writeheader()
+            w.writerows(trades)
+        print("Every trade is in backtest_trades.csv")
+
+
+# ───────────────────────────── Kite session ─────────────────────────────
+TOKEN_FILE = HERE / ".kite_token.json"
+
+
+def kite_client(need_token=True):
+    try:
+        from kiteconnect import KiteConnect
+    except ImportError:
+        raise SystemExit("Run first: pip install kiteconnect")
+    key = os.getenv("KITE_API_KEY")
+    if not key:
+        raise SystemExit("Set the KITE_API_KEY environment variable first.")
+    k = KiteConnect(api_key=key, timeout=10)
+    if need_token:
+        t = json.loads(TOKEN_FILE.read_text()) if TOKEN_FILE.exists() else {}
+        if t.get("day") != str(now_ist().date()):
+            raise SystemExit("Not logged in today. Run: python intraday_bot.py login")
+        k.set_access_token(t["token"])
+    return k
+
+
+def cmd_login(cfg, args):
+    k = kite_client(False)
+    secret = os.getenv("KITE_API_SECRET")
+    if not secret:
+        raise SystemExit("Set the KITE_API_SECRET environment variable first.")
+    print("1. Open this link and log in:\n  ", k.login_url())
+    raw = input("2. Paste the full address you were sent to: ").strip()
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+    s = k.generate_session(q.get("request_token", [raw])[0], api_secret=secret)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"day": str(now_ist().date()), "token": s["access_token"]}, fh)
+    print("Logged in for today.")
+
+
+def instruments(k, symbols) -> dict:
+    found = {i["tradingsymbol"]: i for i in k.instruments("NSE") if i["tradingsymbol"] in symbols}
+    missing = set(symbols) - set(found)
+    if missing:
+        raise SystemExit("Not found on NSE: " + ", ".join(sorted(missing)))
+    return found
+
+
+def cmd_fetch(cfg, args):
+    k = kite_client()
+    (HERE / "data").mkdir(exist_ok=True)
+    end = now_ist()
+    for s, ins in instruments(k, cfg.symbols).items():
+        rows, start = [], end - timedelta(days=args.days)
+        while start < end:
+            stop = min(start + timedelta(days=30), end)
+            rows += k.historical_data(ins["instrument_token"], start, stop, "minute")
+            start = stop + timedelta(minutes=1)
+            time.sleep(0.4)
+        seen = {r["date"]: r for r in rows}
+        with (HERE / "data" / f"{s}.csv").open("w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["date", "open", "high", "low", "close", "volume"])
+            for d in sorted(seen):
+                r = seen[d]
+                w.writerow([d.isoformat(), r["open"], r["high"], r["low"], r["close"], r["volume"]])
+        print(f"{s}: {len(seen)} candles")
+
+
+# ───────────────────────────── realtime ─────────────────────────────
+def backfill(k, ins, eng, now):
+    """If started after 09:15, load today's finished candles."""
+    if now.time() <= OPEN:
+        return
+    for s, i in ins.items():
+        d = eng.data[s]
+        rows = k.historical_data(i["instrument_token"], datetime.combine(now.date(), OPEN), now,
+                                 f"{eng.cfg.candle_minutes}minute")
+        for r in rows:
+            ts = r["date"].astimezone(IST).replace(tzinfo=None)
+            if ts + timedelta(minutes=eng.cfg.candle_minutes) <= now:
+                d.candles.append(Candle(ts, r["open"], r["high"], r["low"], r["close"], r["volume"]))
+                d.last_price = r["close"]
+        eng.seen[s] = len(d.candles)    # never act on old signals
+        time.sleep(0.4)
+
+
+def cmd_realtime(cfg, args, live: bool):
+    from kiteconnect import KiteTicker
+    k = kite_client()
+    stop_file = HERE / "STOP"
+    if stop_file.exists():
+        raise SystemExit("A STOP file is present. Delete it to trade.")
+    lock = HERE / f".running_{'live' if live else 'paper'}"
+    lock_fh = lock.open("w")
+    try:        # two copies on one account would double every order
+        import fcntl
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        log.warning("Cannot check for a second copy on this system. Run only one.")
+    except OSError:
+        raise SystemExit("The bot is already running.")
+    now = now_ist()
+    if now.time() >= hhmm(cfg.square_off):
+        raise SystemExit("Too late: past today's square-off time.")
+    ins = instruments(k, cfg.symbols)
+    if live:
+        worst = cfg.capital * cfg.max_daily_loss_pct / 100
+        print(f"\nLIVE: real orders on {', '.join(cfg.symbols)}\n"
+              f"Capital ₹{cfg.capital:,.0f}. New trades stop and positions close near a "
+              f"₹{worst:,.0f} loss.\nA gap or a halted stock can lose more than that.")
+        if input("Type LIVE to start: ").strip() != "LIVE":
+            raise SystemExit("Cancelled.")
+        broker = LiveBroker(k, cfg, {s: float(i["tick_size"]) or 0.05 for s, i in ins.items()})
+    else:
+        broker = PaperBroker(cfg)
+    eng = Engine(cfg, broker, HERE, "live" if live else "paper")
+    eng.clock, eng.grace = now, 2
+    eng.restore(now.date())
+    backfill(k, ins, eng, now)
+
+    q: queue.Queue = queue.Queue()
+    tokens = {i["instrument_token"]: s for s, i in ins.items()}
+    ws = KiteTicker(k.api_key, k.access_token)
+
+    def on_connect(w, _):
+        w.subscribe(list(tokens))
+        w.set_mode(w.MODE_FULL, list(tokens))
+        log.info("Live prices connected")
+
+    ws.on_connect = on_connect
+    ws.on_ticks = lambda w, ticks: q.put(ticks)
+    ws.on_error = lambda w, code, why: log.warning("Price feed: %s %s", code, why)
+    ws.connect(threaded=True)
+
+    volume: dict = {}
+    heard = {s: 0.0 for s in cfg.symbols}
+    errors, last_status, last_rest = 0, 0.0, 0.0
+    notify(f"[{eng.mode}] Bot started on {', '.join(cfg.symbols)}")
+    try:
+        while True:
+            try:
+                now = eng.clock = now_ist()
+                fresh, batch = set(), []
+                try:
+                    batch.append(q.get(timeout=0.5))
+                    while True:
+                        batch.append(q.get_nowait())
+                except queue.Empty:
+                    pass
+                for t in (t for b in batch for t in b):
+                    sym, ts = tokens.get(t["instrument_token"]), t.get("exchange_timestamp")
+                    if not sym or not ts:
+                        continue
+                    ts = ts.astimezone(IST).replace(tzinfo=None)
+                    if ts.date() != now.date() or not OPEN <= ts.time() < CLOSE:
+                        continue    # pre-open, or an old snapshot on a holiday
+                    v = t.get("volume_traded") or 0
+                    eng.data[sym].add(ts, t["last_price"], max(0, v - volume.get(sym, v)))
+                    volume[sym], heard[sym] = v, time.monotonic()
+                    fresh.add(sym)
+                # Feed silent while holding a position: ask for the price directly.
+                stale = [s for s in eng.pos if time.monotonic() - heard[s] > cfg.stale_data_s]
+                if stale and time.monotonic() - last_rest > 3:
+                    last_rest = time.monotonic()
+                    for name, r in k.ltp([f"NSE:{s}" for s in stale]).items():
+                        s = name.split(":", 1)[1]
+                        eng.data[s].last_price = r["last_price"]
+                        fresh.add(s)
+                for s in fresh:
+                    if s in eng.pos:
+                        eng.manage(s, eng.data[s].last_price)
+                eng.step(now)
+                if stop_file.exists():
+                    eng.halt("STOP file")
+                    eng.exit_all("manual stop")
+                if eng.halted and not eng.pos:
+                    break
+                if eng.halted and all(p.frozen for p in eng.pos.values()) \
+                        and now.time() >= CLOSE:
+                    break
+                if time.monotonic() - last_status > 60:
+                    last_status = time.monotonic()
+                    log.info("open %s | day ₹%+.0f", list(eng.pos) or "none", eng.day_pnl())
+                errors = 0
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                errors += 1
+                log.exception("loop error")
+                if errors == 5:
+                    notify(f"Repeated errors ({e}). Closing positions.", logging.CRITICAL)
+                    eng.halt("repeated errors")
+                    eng.exit_all("repeated errors")
+                time.sleep(min(errors, 5))
+    except KeyboardInterrupt:
+        eng.halt("Ctrl+C")
+        eng.exit_all("manual stop")
+    try:
+        ws.close()
+    except Exception:
+        pass
+    left = f" STILL OPEN, CHECK KITE: {', '.join(eng.pos)}" if eng.pos else ""
+    notify(f"[{eng.mode}] Finished ({eng.halted}). Day net ₹{eng.realised:+.0f} "
+           f"in {eng.entries} trades.{left}", logging.CRITICAL if left else logging.INFO)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["demo", "login", "fetch", "backtest", "paper", "live"])
+    ap.add_argument("--days", type=int, default=60, help="fetch: days of history")
+    ap.add_argument("--seed", type=int, help="demo: repeat the same random day")
+    ap.add_argument("--delay", type=float, default=0.02, help="demo: seconds per market minute")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        datefmt="%H:%M:%S", stream=sys.stdout)
+    if args.command in ("paper", "live"):
+        fh = logging.FileHandler(HERE / "bot.log")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.getLogger().addHandler(fh)
+    cfg = Config.load(HERE / "config.json")
+    if args.command in ("paper", "live"):
+        kite_client()
+        cmd_realtime(cfg, args, args.command == "live")
+    else:
+        {"demo": cmd_demo, "login": cmd_login, "fetch": cmd_fetch,
+         "backtest": cmd_backtest}[args.command](cfg, args)
+
+
+if __name__ == "__main__":
+    main()

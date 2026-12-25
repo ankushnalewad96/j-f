@@ -1,0 +1,10 @@
+.kite_token.json
+.env
+state_*
+trades_*.csv
+backtest_trades.csv
+bot.log
+.running_*
+STOP
+data/
+__pycache__/
