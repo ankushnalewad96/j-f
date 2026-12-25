@@ -3,7 +3,8 @@
 Trading bot for NSE (Upstox or Zerodha).
 
   python intraday_bot.py invest               Nifty + gold strategy: check it now
-  python intraday_bot.py serve                run it every month, controlled by Telegram
+  python intraday_bot.py serve                run every day, controlled by Telegram
+                                              (BOT_STRATEGY=intraday or invest)
 
 The intraday strategy below LOST money on real data (see README.md):
 
@@ -1625,7 +1626,7 @@ def cmd_serve(cfg, args):
         raise SystemExit("BOT_MODE must be paper or live.")
     phone = Phone(cfg, mode)
     threading.Thread(target=phone.run, daemon=True).start()
-    strategy = os.getenv("BOT_STRATEGY", "invest").strip()
+    strategy = os.getenv("BOT_STRATEGY", "intraday").strip()
     if strategy not in ("invest", "intraday"):
         raise SystemExit("BOT_STRATEGY must be invest or intraday.")
     notify(f"Server started: {strategy} strategy, {mode} mode.")

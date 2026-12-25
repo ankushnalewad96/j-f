@@ -2,7 +2,9 @@
 
 Python 3.10+, nothing else to install for Upstox. Keep the files in one folder.
 
-## The strategy: half Nifty, half gold
+## Optional long-term strategy: half Nifty, half gold
+
+Off by default. Turn it on with `BOT_STRATEGY=invest`.
 
 The bot holds two ETFs, NIFTYBEES and GOLDBEES, 50% each. Once a month it checks them. If either has drifted more than 5% of the total from its target, it sells some of the winner and buys the other. Otherwise it does nothing. Expect about two orders a year after the first purchase.
 
@@ -33,7 +35,7 @@ If it says an order is unclear, look up what really traded in the Upstox app and
 
 # The intraday strategy
 
-Everything below is the older breakout strategy. It runs only with `BOT_STRATEGY=intraday`. Setup steps for the PC, server, Telegram and Upstox apply to both.
+This is what the bot runs by default. Setup steps for the PC, server, Telegram and Upstox apply to both.
 
     python intraday_bot.py demo      # try it, no account needed
 
@@ -48,6 +50,12 @@ Replayed on real 1-minute NSE prices, January 2022 to October 2026, with slippag
 The software is useful for paper trading and for testing other strategies. This strategy has no edge.
 
 Price data: github.com/nathamlan2020-create/nsedata (not included here).
+
+### Search for a better intraday strategy
+
+268 other intraday rules were tested on 33 large stocks: gaps, morning momentum and reversal, relative strength, market direction, VWAP distance, volume surges and "stocks in play" breakouts. Rules were chosen on 2015-2019 and checked on 2020 to July 2026.
+
+None earned enough to cover costs. The steadiest was following stocks that are far from VWAP around noon until 15:10. It earned about 0.05% a trade before costs in 2020-26, while a round trip costs roughly 0.15% to 0.29%.
 
 ## What it does
 
