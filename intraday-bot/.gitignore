@@ -8,3 +8,4 @@ bot.log
 STOP
 data/
 __pycache__/
+bot.env

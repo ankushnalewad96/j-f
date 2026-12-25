@@ -201,11 +201,15 @@ class Telegram(unittest.TestCase):
         s.feed(42, "/stop", age=9999); s.assertTrue(b.STOP_FILE.exists())
         s.feed(42, "/start", age=9999); s.assertTrue(b.STOP_FILE.exists())
         s.feed(42, "/start"); s.assertFalse(b.STOP_FILE.exists())
+    def test_env_file(s):
+        f = Path(tempfile.mkdtemp()) / "bot.env"; f.write_text("# note\nZZ_A=1=2\nTELEGRAM_CHAT_ID=99\n", encoding="utf-8")
+        with mock.patch.dict(os.environ): b.load_env(f); s.assertEqual((os.environ["ZZ_A"], os.environ["TELEGRAM_CHAT_ID"]), ("1=2", "42"))
     def test_login(s):
         def http(r):
             s.assertEqual(dict(urllib.parse.parse_qsl(r.data.decode()))["code"], "abc"); return b'{"access_token":"tok"}'
         with mock.patch.object(u, "_http", http): s.feed(42, "https://127.0.0.1/?code=abc")
-        s.assertTrue(b.logged_in(s.cfg)); s.assertEqual(b.TOKEN_FILE.stat().st_mode & 0o777, 0o600)
+        s.assertTrue(b.logged_in(s.cfg))
+        if os.name != "nt": s.assertEqual(b.TOKEN_FILE.stat().st_mode & 0o777, 0o600)
         s.assertIn("deleteMessage", [m for m, _ in s.sent])
 
 

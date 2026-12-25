@@ -10,10 +10,9 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
 
-IST = ZoneInfo("Asia/Kolkata")
+IST = timezone(timedelta(hours=5, minutes=30))
 API, ORDERS = "https://api.upstox.com", "https://api-hft.upstox.com"
 INSTRUMENTS = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 UA = {"User-Agent": "intraday-bot/1.0", "Accept": "application/json"}

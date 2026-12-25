@@ -36,12 +36,11 @@ import urllib.request
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
-from datetime import date, datetime, time as dtime, timedelta
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
-IST = ZoneInfo("Asia/Kolkata")
+IST = timezone(timedelta(hours=5, minutes=30))   # fixed: India has no clock changes
 OPEN, CLOSE = dtime(9, 15), dtime(15, 30)
 log = logging.getLogger("bot")
 
@@ -1125,8 +1124,12 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     try:        # two copies on one account would double every order
         import fcntl
         fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except ImportError:
-        log.warning("Cannot check for a second copy on this system. Run only one.")
+    except ImportError:     # Windows
+        import msvcrt
+        try:
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise SystemExit("The bot is already running.")
     except OSError:
         raise SystemExit("The bot is already running.")
     now = now_ist()
@@ -1305,7 +1308,24 @@ class Phone:
                 time.sleep(5)
 
 
+def load_env(path: Path):
+    """Read private settings from bot.env when run on a PC. Real variables win."""
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            k, eq, v = line.strip().partition("=")
+            if eq and not k.startswith("#"):
+                os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
+
+
+def keep_awake():
+    """Ask Windows not to sleep while the bot runs. Closing the lid still can."""
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+
+
 def cmd_serve(cfg, args):
+    keep_awake()
     mode = os.getenv("BOT_MODE", "paper").strip()
     if mode not in ("paper", "live"):
         raise SystemExit("BOT_MODE must be paper or live.")
@@ -1345,6 +1365,10 @@ def cmd_serve(cfg, args):
 
 
 def main():
+    for out in (sys.stdout, sys.stderr):    # Windows consoles may not know the rupee sign
+        if hasattr(out, "reconfigure"):
+            out.reconfigure(encoding="utf-8", errors="replace")
+    load_env(HERE / "bot.env")
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["demo", "login", "fetch", "backtest", "paper", "live",
@@ -1356,7 +1380,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S", stream=sys.stdout)
     if args.command in ("paper", "live", "serve"):
-        fh = logging.FileHandler(HERE / "bot.log")
+        fh = logging.FileHandler(HERE / "bot.log", encoding="utf-8")
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logging.getLogger().addHandler(fh)
     cfg = Config.load(HERE / "config.json")

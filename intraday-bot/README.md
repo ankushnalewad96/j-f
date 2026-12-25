@@ -16,6 +16,17 @@ Demo prices are made up and have trends built in. A demo profit means nothing.
 
 Limits: 3 open positions, 5 trades a day, one try per stock, and everything is closed when the day's loss reaches 1.5% of capital. Prices are read once a second.
 
+## Run it on a Windows PC
+
+1. Install Python 3.10+ from python.org and tick **Add python.exe to PATH**.
+2. On GitHub, choose the `question_answer_system` branch, then Code > Download ZIP, and unzip it.
+3. In the `intraday-bot` folder, double-click `demo.bat` to see it work. No account needed.
+4. Double-click `start.bat`. The first time, it opens `bot.env` in Notepad. Fill in the Telegram and Analytics Token lines (steps 2 and 3 of the server section), keep `BOT_MODE=paper`, save, and run `start.bat` again.
+
+Keep the window open and the PC on, awake and online from 9:00 to 15:15. Closing the lid can still put a laptop to sleep. If the bot starts after 9:15 it loads the morning's prices and carries on.
+
+For live orders your home internet needs a static IP registered with Upstox; ask your provider. If the PC loses power or internet in live mode, only the stop-loss at the exchange keeps working.
+
 ## Put it on a server
 
 Any small Ubuntu 22.04+ server in India works. Pick one with a **static IP**.
