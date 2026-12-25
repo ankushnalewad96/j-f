@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 import intraday_bot as b
 import upstox_api as u
-import learner, random
+import invest, learner, random
 logging.disable(logging.CRITICAL)
 
 
@@ -128,7 +128,7 @@ KEY = "NSE_EQ|INE1"
 
 class FakeUpstox:
     """Answers Upstox's web addresses in its documented format, on top of FakeKite."""
-    def __init__(s, k): s.k, s.calls = k, []
+    def __init__(s, k): s.k, s.calls, s.product = k, [], "I"
     def order(s, o):
         return dict(order_id=o["order_id"], status=o["status"].lower(), tag=o["tag"], quantity=o["quantity"],
                     filled_quantity=o["filled_quantity"], average_price=o["average_price"], order_type=o["order_type"],
@@ -142,7 +142,7 @@ class FakeUpstox:
             return gzip.compress(json.dumps([dict(segment="NSE_EQ", instrument_type="EQ", tick_size=5.0,
                                                   trading_symbol="X", instrument_key=KEY)]).encode())
         if at == ("POST", "api-hft", "/v3/order/place"):
-            assert body["product"] == "I" and body["order_type"] in ("LIMIT", "SL") and body["instrument_token"] == KEY
+            assert body["product"] == s.product and body["order_type"] in ("LIMIT", "SL") and body["instrument_token"] == KEY
             d = {"order_ids": [k.place_order(tradingsymbol="X", **{f: body[f] for f in
                  ("quantity", "price", "tag", "order_type", "transaction_type", "trigger_price")})]}
         elif at == ("PUT", "api-hft", "/v3/order/modify"):
@@ -212,6 +212,53 @@ class Telegram(unittest.TestCase):
         s.assertTrue(b.logged_in(s.cfg))
         if os.name != "nt": s.assertEqual(b.TOKEN_FILE.stat().st_mode & 0o777, 0o600)
         s.assertIn("deleteMessage", [m for m, _ in s.sent])
+
+
+class Invest(unittest.TestCase):
+    W, P, D = {"N": .5, "G": .5}, {"N": 250.0, "G": 100.0}, date(2026, 1, 5)
+    def setUp(s): s.dir = Path(tempfile.mkdtemp()); s.said = []
+    def inv(s, budget=100000): return invest.Investor(s.dir, "paper", budget, s.W, .05, s.said.append)
+    def buy(s):
+        i = s.inv(); i.trade(i.proposal(s.P), s.P, b.PaperBroker(b.Config()), s.D); return i
+    def test_first_buy_and_ledger(s):
+        i = s.buy(); v = [i.s["qty"][k] * s.P[k] for k in s.W]
+        s.assertTrue(all(48500 < x < 50000 for x in v)); s.assertGreaterEqual(i.s["cash"], 0)
+        s.assertFalse(s.inv().due(s.D)); s.assertTrue(s.inv().due(date(2026, 2, 2))); s.assertEqual(s.inv().proposal(s.P), [])
+    def test_rebalance(s):
+        i = s.buy(); s.assertEqual(i.proposal({"N": 260., "G": 105.}), [])
+        p = {"N": 330., "G": 100.}; o = i.proposal(p); s.assertEqual([(x[0], x[1]) for x in o], [("SELL", "N"), ("BUY", "G")])
+        i.trade(o, p, b.PaperBroker(b.Config()), s.D); s.assertGreaterEqual(i.s["cash"], 0); s.assertEqual(i.proposal(p), [])
+    def test_more_money(s): s.buy(); i = s.inv(150000); s.assertTrue(i.due(s.D)); s.assertEqual({x[0] for x in i.proposal(s.P)}, {"BUY"})
+    def test_split_refused(s):
+        i = s.buy()
+        with s.assertRaises(RuntimeError): i.proposal({"N": 25., "G": 100.})
+    def test_uncertain_blocks_until_resolved(s):
+        class Br:
+            def execute(*a): raise b.OrderUncertain("?")
+        i = s.inv()
+        with s.assertRaises(b.OrderUncertain): i.trade(i.proposal(s.P), s.P, Br(), s.D, b.OrderFailed)
+        i = s.inv(); s.assertTrue(i.blocked())
+        with s.assertRaises(RuntimeError): i.trade(i.proposal(s.P), s.P, Br(), s.D, b.OrderFailed)
+        i.resolve(10, 250., s.D); s.assertEqual((i.blocked(), i.s["qty"]["N"]), ("", 10))
+    def test_refused_retries(s):
+        class Br:
+            def execute(*a): raise b.OrderFailed("no funds")
+        i = s.inv(); s.assertFalse(i.trade(i.proposal(s.P), s.P, Br(), s.D, b.OrderFailed)); s.assertTrue(s.inv().due(s.D)); s.assertEqual(s.inv().s["cash"], 100000)
+
+
+class InvestLive(unittest.TestCase):
+    """Real order path through the simulated Upstox, as delivery orders."""
+    def run_once(s, ok):
+        k = FakeKite(); web = FakeUpstox(k); web.product = "D"; d = Path(tempfile.mkdtemp())
+        cfg = b.Config(invest_weights={"X": 1.0}, invest_budget=10000); c = u.Upstox("t")
+        q = lambda n: {"NSE:X": dict(last_price=100.0, exchange_timestamp=datetime.now(b.IST))}
+        with mock.patch.object(u, "_http", web), mock.patch.object(b, "HERE", d), mock.patch.object(c, "ltp", q), \
+                mock.patch.object(b, "broker_client", lambda *a, **z: c), mock.patch.object(b, "notify", lambda *a, **z: None):
+            r = b.invest_once(cfg, "live", lambda t: ok); again = b.invest_once(cfg, "live", lambda t: ok) if ok else None
+        return r, again, k
+    def test_needs_approval(s): r, _, k = s.run_once(False); s.assertFalse(r); s.assertEqual(k.o, {})
+    def test_buys_once(s):
+        r, again, k = s.run_once(True); s.assertTrue(r and again); s.assertEqual(len(k.o), 1); s.assertIn(k.net["X"], (98, 99))
 
 
 class AI(unittest.TestCase):

@@ -6,6 +6,12 @@
     "INFY",
     "SBIN"
   ],
+  "invest_budget": 100000,
+  "invest_weights": {
+    "NIFTYBEES": 0.5,
+    "GOLDBEES": 0.5
+  },
+  "invest_band": 0.05,
   "ai": "auto",
   "learn_days": 365,
   "learn_symbols": [

@@ -1,10 +1,41 @@
-# Intraday bot for NSE stocks (Upstox, also Zerodha)
+# Trading bot for NSE (Upstox, also Zerodha)
 
 Python 3.10+, nothing else to install for Upstox. Keep the files in one folder.
 
-    python intraday_bot.py demo      # try it now, no account needed
+## The strategy: half Nifty, half gold
 
-Demo prices are made up and have trends built in. A demo profit means nothing.
+The bot holds two ETFs, NIFTYBEES and GOLDBEES, 50% each. Once a month it checks them. If either has drifted more than 5% of the total from its target, it sells some of the winner and buys the other. Otherwise it does nothing. Expect about two orders a year after the first purchase.
+
+It was the best of 6 index and gold strategies on 2010-2018 data, and was then checked on 2019 to October 2026, which played no part in the choice:
+
+| After costs | Return a year, 2010-18 | Return a year, 2019-26 | Worst fall, 2010-26 |
+|---|---|---|---|
+| **Half Nifty, half gold** | **7.9%** | **16.1%** | **-22%** |
+| Nifty 50 alone | 8.5% | 10.1% | -38% |
+
+- Nifty figures leave out dividends, about 1% a year.
+- 2019-26 was an unusually strong time for gold. Expect less in future.
+- It can lose money: the worst 12 months were -11%.
+- Before tax. Selling at a profit is taxed.
+
+12 stock strategies were tried too (momentum, low volatility, breakouts, dips, trend and others). The one that did best on 2010-2018 did not clearly beat the index afterwards.
+
+### Use it
+
+    python intraday_bot.py invest     # check now, during market hours
+    python intraday_bot.py serve      # every month by itself, with Telegram
+
+It starts in paper mode. Set `invest_budget` in `config.json` to the rupees it may manage. Raising it later invests the extra. The bot keeps its own ledger, so ETFs you bought yourself are left alone.
+
+In live mode it sends the exact orders to Telegram and places them only after you reply `/yes` and log in to Upstox. Selling shares through the API may need Upstox's DDPI or an eDIS approval; without it the sale is refused and nothing is lost.
+
+If it says an order is unclear, look up what really traded in the Upstox app and run `python intraday_bot.py resolve --qty UNITS --price PRICE`.
+
+# The intraday strategy
+
+Everything below is the older breakout strategy. It runs only with `BOT_STRATEGY=intraday`. Setup steps for the PC, server, Telegram and Upstox apply to both.
+
+    python intraday_bot.py demo      # try it, no account needed
 
 ## Test result: do not trade this with real money
 
@@ -74,7 +105,7 @@ Any small Ubuntu 22.04+ server in India works. Pick one with a **static IP**.
     sudo tradebot check
     sudo systemctl restart intraday-bot
 
-The bot now paper-trades every weekday by itself and reports on Telegram.
+The bot now runs by itself and reports on Telegram.
 
 **5. Test on real history.**
 
@@ -86,7 +117,8 @@ The bot now paper-trades every weekday by itself and reports on Telegram.
 | Send | What happens |
 |---|---|
 | `/status` | Open positions and the day's P&L |
-| `/stop` | Closes everything and stays stopped until you send `/start` |
+| `/stop` | Intraday: closes everything. Nifty + gold: places no more orders, keeps the ETFs. Stays stopped until you send `/start` |
+| `/yes` | Approves the orders it just showed you (Nifty + gold, live mode) |
 | `/start` | Allows trading again |
 | `/login` | Sends a new Upstox login link (live mode) |
 

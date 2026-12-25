@@ -153,7 +153,7 @@ class Upstox:
     def place_order(self, *, tradingsymbol, transaction_type, quantity, order_type, price, tag,
                     trigger_price=0, validity="DAY", variety=None, exchange=None, product=None):
         ids = self._call("POST", f"{ORDERS}/v3/order/place", dict(
-            quantity=quantity, product="I", validity=validity, price=price, tag=tag,
+            quantity=quantity, product="D" if product == "CNC" else "I", validity=validity, price=price, tag=tag,
             instrument_token=self.keys[tradingsymbol], order_type=order_type,
             transaction_type=transaction_type, disclosed_quantity=0,
             trigger_price=trigger_price, is_amo=False, slice=False))["order_ids"]

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """
-Autonomous intraday bot for NSE equities (Upstox or Zerodha).
+Trading bot for NSE (Upstox or Zerodha).
+
+  python intraday_bot.py invest               Nifty + gold strategy: check it now
+  python intraday_bot.py serve                run it every month, controlled by Telegram
+
+The intraday strategy below LOST money on real data (see README.md):
+
 
   python intraday_bot.py demo                 simulated market, no account needed
   python intraday_bot.py login                daily broker login
@@ -10,7 +16,6 @@ Autonomous intraday bot for NSE equities (Upstox or Zerodha).
   python intraday_bot.py paper                real live prices, simulated orders
   python intraday_bot.py live                 REAL orders, REAL money
   python intraday_bot.py check                test the broker connection, no orders
-  python intraday_bot.py serve                run every weekday, controlled by Telegram
 
 Strategy : opening-range breakout + VWAP + volume confirmation, long and short.
 Exits    : stop-loss resting at the exchange, half booked at target 1, stop to
@@ -40,6 +45,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
+import invest
 import learner
 
 HERE = Path(__file__).resolve().parent
@@ -62,6 +68,10 @@ def hhmm(s: str) -> dtime:
 class Config:
     symbols: list = field(default_factory=lambda: [
         "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN"])
+    # Nifty + gold strategy
+    invest_budget: float = 100000
+    invest_weights: dict = field(default_factory=lambda: {"NIFTYBEES": 0.5, "GOLDBEES": 0.5})
+    invest_band: float = 0.05     # rebalance when this far off target
     # AI: "auto" = use it once it has passed its test on unseen days
     #     "off"  = plain rules only
     ai: str = "auto"
@@ -125,6 +135,11 @@ class Config:
     def validate(self):
         checks = {
             "broker must be upstox or zerodha": self.broker in ("upstox", "zerodha"),
+            "invest_budget must be positive": self.invest_budget > 0,
+            "invest_weights must be positive and add up to 1":
+                bool(self.invest_weights) and min(self.invest_weights.values()) > 0
+                and abs(sum(self.invest_weights.values()) - 1) < 1e-6,
+            "invest_band must be between 0.01 and 0.5": 0.01 <= self.invest_band <= 0.5,
             "ai must be auto or off": self.ai in ("auto", "off"),
             "symbols must not be empty": bool(self.symbols),
             "symbols must be unique": len(set(self.symbols)) == len(self.symbols),
@@ -339,6 +354,7 @@ class PaperBroker:
 class LiveBroker:
     """Upstox or Zerodha. Uses only LIMIT and SL (stop-limit) orders, intraday product."""
     simulated = False
+    product = "MIS"         # CNC for delivery
     FINAL = ("COMPLETE", "REJECTED", "CANCELLED")
 
     def __init__(self, kite, cfg: Config, ticks: dict, sleep=time.sleep):
@@ -356,7 +372,7 @@ class LiveBroker:
         tag = "ib" + uuid.uuid4().hex[:16]
         self._throttle()
         try:
-            return self.k.place_order(variety="regular", exchange="NSE", product="MIS",
+            return self.k.place_order(variety="regular", exchange="NSE", product=self.product,
                                       validity="DAY", tag=tag, **kw)
         except Exception as e:
             if type(e).__name__ in ("InputException", "TokenException",
@@ -1056,9 +1072,10 @@ def cmd_login(cfg, args):
 def cmd_check(cfg, args):
     trading = logged_in(cfg)
     k = broker_client(cfg, trading)
-    ins = instruments(k, cfg.symbols)
+    want = list(dict.fromkeys(list(cfg.invest_weights) + cfg.symbols))
+    ins = instruments(k, want)
     print("Stocks found:", ", ".join(f"{s} (tick {float(i['tick_size'])})" for s, i in ins.items()))
-    for name, q in k.ltp([f"NSE:{s}" for s in cfg.symbols]).items():
+    for name, q in k.ltp([f"NSE:{s}" for s in want]).items():
         print(f"  {name}: {q['last_price']}")
     if trading:
         print(f"Orders today: {len(k.orders() or [])} | "
@@ -1166,7 +1183,8 @@ def cmd_learn(cfg, args=None, download=True):
 def rules_id(cfg) -> str:
     """The model only fits the trading rules it was trained with."""
     skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
-            "max_trades_per_day", "max_daily_loss_pct", "entry_timeout_s", "stale_data_s", "broker"}
+            "max_trades_per_day", "max_daily_loss_pct", "invest_budget", "invest_weights",
+            "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
     return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
 
 
@@ -1390,7 +1408,7 @@ class Phone:
     """Telegram control. Listens only to your own chat; needs no open ports."""
 
     def __init__(self, cfg, mode):
-        self.cfg, self.mode, self.offset = cfg, mode, 0
+        self.cfg, self.mode, self.offset, self.strategy = cfg, mode, 0, "intraday"
         self.token, self.chat = env("TELEGRAM_TOKEN"), env("TELEGRAM_CHAT_ID")
 
     def call(self, method, **kw):
@@ -1400,6 +1418,9 @@ class Phone:
 
     def status(self) -> str:
         eng = CURRENT.get("engine")
+        if self.strategy == "invest":
+            return investor(self.cfg, self.mode).status() + (
+                "\nStopped: send /start to allow orders." if STOP_FILE.exists() else "")
         if not eng:
             return f"{self.mode}: not trading right now." + (
                 " Stopped: send /start to allow trading." if STOP_FILE.exists() else "")
@@ -1412,6 +1433,9 @@ class Phone:
         cmd = text.strip().split()[0].lower() if text.strip() else ""
         if cmd == "/stop":          # honoured however late it arrives
             STOP_FILE.touch()
+            if self.strategy == "invest":
+                CURRENT.pop("plan", None)
+                return "Stopped. Your ETFs stay as they are. Send /start to allow orders again."
             return "Stopping. Closing any open positions. Send /start to allow trading again."
         if age > 600:
             return ""
@@ -1420,6 +1444,9 @@ class Phone:
             return f"Trading allowed ({self.mode})."
         if cmd == "/status":
             return self.status()
+        if cmd == "/yes":
+            CURRENT["yes"] = time.time()
+            return "Approved. Placing the orders." if CURRENT.get("plan") else "Nothing is waiting for approval."
         if cmd == "/login":
             return self.ask_login()
         if text.strip().startswith("http") and ("code=" in text or "request_token=" in text):
@@ -1428,7 +1455,7 @@ class Phone:
                 return "Logged in for today."
             except (Exception, SystemExit) as e:
                 return f"Login failed: {e}\nSend /login for a new link."
-        return "Commands: /status /stop /start /login"
+        return "Commands: /status /yes /stop /start /login"
 
     def ask_login(self) -> str:
         return ("Open this, log in, then copy the full address of the page you land on "
@@ -1476,6 +1503,121 @@ def keep_awake():
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
 
 
+# ───────────────────────────── Nifty + gold ─────────────────────────────
+def investor(cfg, mode) -> invest.Investor:
+    return invest.Investor(HERE, mode, cfg.invest_budget, cfg.invest_weights, cfg.invest_band, notify)
+
+
+def invest_prices(cfg, k, today) -> dict:
+    """Live prices, or {} if the market has not traded today."""
+    out = {}
+    for name, q in k.ltp([f"NSE:{s}" for s in cfg.invest_weights]).items():
+        ts = q.get("exchange_timestamp")
+        if ts and ts.astimezone(IST).date() != today:
+            return {}
+        out[name.split(":", 1)[1]] = float(q["last_price"])
+    return out if set(out) == set(cfg.invest_weights) else {}
+
+
+def invest_broker(cfg, k, ins, live):
+    if not live:
+        return PaperBroker(cfg)
+    b = LiveBroker(k, cfg, {s: float(i["tick_size"]) or 0.05 for s, i in ins.items()})
+    b.product = "CNC"
+    return b
+
+
+def invest_once(cfg, mode, approve) -> bool:
+    """Check and, if needed, trade. True when finished for this month."""
+    inv, today = investor(cfg, mode), now_ist().date()
+    if inv.blocked():
+        raise SystemExit(inv.blocked())
+    if not inv.due(today):
+        return True
+    live = mode == "live"
+    k = broker_client(cfg, trading=False)
+    ins = instruments(k, list(cfg.invest_weights))
+    price = invest_prices(cfg, k, today)
+    if not price:
+        return False        # holiday, or no trades yet
+    orders = inv.proposal(price)
+    if not orders:
+        inv.finish(price, today)
+        notify(f"[{mode}] Monthly check: nothing to change.\n" + inv.status(price))
+        return True
+    if live:
+        if not approve(f"[live] REAL orders to approve:\n{inv.describe(orders, price)}"):
+            return False
+        k = broker_client(cfg, trading=True)
+        ins = instruments(k, list(cfg.invest_weights))
+        price = invest_prices(cfg, k, today)        # may have moved while waiting
+        fresh = inv.proposal(price) if price else []
+        same = {(a, s) for a, s, _ in orders} == {(a, s) for a, s, _ in fresh}
+        if not same or any(q > 1.03 * q0 + 1 for (_, _, q), (_, _, q0) in zip(fresh, orders)):
+            notify("[live] Prices moved too much since you approved. Nothing was ordered.")
+            return False
+        orders = fresh
+    try:
+        done = inv.trade(orders, price, invest_broker(cfg, k, ins, live), today, OrderFailed)
+    except OrderUncertain:
+        raise SystemExit("URGENT: " + inv.blocked())
+    notify(inv.status(price) + ("" if done else "\nNot everything filled. Trying again next trading day."))
+    return done
+
+
+def cmd_invest(cfg, args):
+    mode = os.getenv("BOT_MODE", "paper").strip()
+    if STOP_FILE.exists():
+        raise SystemExit("A STOP file is present. Delete it to allow orders.")
+    now = now_ist()
+    if now.weekday() > 4 or not dtime(9, 20) <= now.time() <= dtime(15, 20):
+        raise SystemExit("The market is closed. Run this on a trading day, 9:20 to 15:20.\n"
+                         + investor(cfg, mode).status())
+    ask = lambda text: input(f"{text}\nType YES to place them: ").strip() == "YES"
+    if not invest_once(cfg, mode, ask):
+        print("Not finished. If the market is open, run this again later.")
+    else:
+        print(investor(cfg, mode).status())
+
+
+def cmd_resolve(cfg, args):
+    inv = investor(cfg, os.getenv("BOT_MODE", "paper").strip())
+    inv.resolve(args.qty, args.price, now_ist().date())
+    print("Recorded.\n" + inv.status())
+
+
+def serve_invest(cfg, mode, phone):
+    phone.strategy = "invest"
+    tried = None
+
+    def approve(text) -> bool:
+        """Wait today for /yes, sent after this plan, and for a broker login."""
+        CURRENT.pop("yes", None)
+        CURRENT["plan"] = True
+        notify(text + "\nSend /yes to place them, today before 15:00. /stop cancels."
+               + ("" if logged_in(cfg) else "\nAlso needed: " + phone.ask_login()))
+        try:
+            while now_ist().time() < dtime(15, 0) and not STOP_FILE.exists():
+                if CURRENT.get("yes") and logged_in(cfg):
+                    return True
+                time.sleep(2)
+            return False
+        finally:
+            CURRENT.pop("plan", None)
+
+    while True:
+        now = now_ist()
+        if (tried == now.date() or now.weekday() > 4 or STOP_FILE.exists()
+                or not dtime(10, 0) <= now.time() < dtime(15, 0)):
+            time.sleep(5)
+            continue
+        tried = now.date()
+        try:
+            invest_once(cfg, mode, approve)
+        except (Exception, SystemExit) as e:
+            notify(f"[{mode}] Monthly check failed: {e}", logging.ERROR)
+
+
 def cmd_serve(cfg, args):
     keep_awake()
     mode = os.getenv("BOT_MODE", "paper").strip()
@@ -1483,7 +1625,12 @@ def cmd_serve(cfg, args):
         raise SystemExit("BOT_MODE must be paper or live.")
     phone = Phone(cfg, mode)
     threading.Thread(target=phone.run, daemon=True).start()
-    notify(f"Server started in {mode} mode.")
+    strategy = os.getenv("BOT_STRATEGY", "invest").strip()
+    if strategy not in ("invest", "intraday"):
+        raise SystemExit("BOT_STRATEGY must be invest or intraday.")
+    notify(f"Server started: {strategy} strategy, {mode} mode.")
+    if strategy == "invest":
+        return serve_invest(cfg, mode, phone)
     needs_login = mode == "live" or cfg.broker != "upstox" \
         or not os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip()
     needs_token = not os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip()
@@ -1532,7 +1679,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["demo", "login", "fetch", "backtest", "paper", "live",
-                                        "check", "serve", "learn"])
+                                        "check", "serve", "learn", "invest", "resolve"])
+    ap.add_argument("--qty", type=int, default=0, help="resolve: units that really traded")
+    ap.add_argument("--price", type=float, default=0, help="resolve: their average price")
     ap.add_argument("--days", type=int, default=60, help="fetch: days of history")
     ap.add_argument("--seed", type=int, help="demo: repeat the same random day")
     ap.add_argument("--delay", type=float, default=0.02, help="demo: seconds per market minute")
@@ -1548,7 +1697,8 @@ def main():
         cmd_realtime(cfg, args, args.command == "live")
     else:
         {"demo": cmd_demo, "login": cmd_login, "fetch": cmd_fetch,
-         "backtest": cmd_backtest, "check": cmd_check, "learn": cmd_learn, "serve": cmd_serve}[args.command](cfg, args)
+         "backtest": cmd_backtest, "check": cmd_check, "learn": cmd_learn,
+         "invest": cmd_invest, "resolve": cmd_resolve, "serve": cmd_serve}[args.command](cfg, args)
 
 
 if __name__ == "__main__":
