@@ -84,6 +84,7 @@ class Config:
     ai_order_value: float = 40000     # rupees per AI trade
     ai_stop_pct: float = 3.0
     ai_target_pct: float = 15.0       # take the profit at once; 0 = no target
+    ai_max_fall: float = 7000         # rupees lost from the best point: the AI stops trading
     record: bool = True           # save live queues, news and options data in ./recordings
     # monthly strong-stocks strategy, paper only, runs beside the intraday one
     momentum: bool = True
@@ -162,6 +163,7 @@ class Config:
                 self.brokerage_pct >= 0 and self.brokerage_cap >= 0,
             "ai must be auto or off": self.ai in ("auto", "off"),
             "strategy must be ai, vwap or breakout": self.strategy in ("ai", "vwap", "breakout"),
+            "ai_max_fall must be positive": self.ai_max_fall > 0,
             "ai_target_pct must be 0 (off) or at least 1":
                 self.ai_target_pct == 0 or self.ai_target_pct >= 1,
             "ai_order_value must be positive and ai_stop_pct between 0 and 5":
@@ -1359,7 +1361,7 @@ def rules_id(cfg) -> str:
     """The model only fits the trading rules it was trained with."""
     skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
             "max_trades_per_day", "max_daily_loss_pct", "invest_budget", "invest_weights",
-            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
+            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "ai_max_fall", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
     return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
 
 
@@ -1507,6 +1509,12 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
         if brain.age_days(now.date()) > 365:
             notify("The AI learned more than a year ago. It should be trained again.", logging.WARNING)
         eng.brain = brain
+        lost = worst_fall(trades_file(HERE, eng.mode, cfg))
+        if lost >= cfg.ai_max_fall:
+            brain.m["threshold"] = float("inf")     # keeps recording prices, takes no trades
+            notify(f"[{eng.mode}] Capital protection: the AI has lost \u20b9{lost:,.0f} from its best point. "
+                   f"The limit is \u20b9{cfg.ai_max_fall:,.0f}, so it takes no more trades. "
+                   "Prices are still being recorded.", logging.WARNING)
         now = eng.clock = now_ist()     # loading takes about half a minute
     eng.restore(now.date())
     if live and cfg.ai == "auto" and not passed:    # still look after open positions
@@ -1601,7 +1609,7 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
         k.recorder = None       # nothing more is added while the last block is written
         extra.close()
         notify(f"[{eng.mode}] {rec.summary()}\n{extra.summary()}")
-    if brain and not eng.entries and brain.best[1]:
+    if brain and not eng.entries and brain.best[1] and brain.m["threshold"] < 1e9:
         notify(f"[{eng.mode}] No AI trade today. Strongest was {brain.best[1]} at "
                f"{abs(brain.best[0]):.1f}, and it needs {brain.m['threshold']:.1f}.")
     left = f" STILL OPEN, CHECK YOUR BROKER APP: {', '.join(eng.pos)}" if eng.pos else ""
@@ -1610,6 +1618,18 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
 
 
 # ───────────────────────────── server mode ─────────────────────────────
+def worst_fall(file: Path) -> float:
+    """Biggest drop, in rupees, from the best total so far. Counts all recorded trades."""
+    total = best = fall = 0.0
+    if file.exists():
+        with file.open() as fh:
+            for r in csv.DictReader(fh):
+                total += float(r["net"])
+                best = max(best, total)
+                fall = max(fall, best - total)
+    return fall
+
+
 def weekly_report(cfg, mode: str, today: date) -> str:
     """This week's and the running result, in plain rupees."""
     f = trades_file(HERE, mode, cfg)

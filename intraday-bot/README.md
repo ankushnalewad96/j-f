@@ -71,6 +71,8 @@ The bot has three intraday strategies, set by `"strategy"` in `config.json`. **N
 - At eight times a day, 10:00 to 13:30, it reads 61 indicators for 33 large stocks: classic ones (RSI, MACD, Bollinger, ADX, Ichimoku, VWAP) and mathematical ones (volatility, entropy, Markov probabilities, Kalman filter, wavelets, Fourier, mean reversion, principal components).
 - Three models vote: Bayesian regression, ridge regression and logistic probability. They learned from the 4 years to 19 October 2026.
 - It takes at most one trade a day, of Rs 40,000, and only when the vote is strong. A 3% stop, profit taken at once at +15% (`ai_target_pct`, 0 turns it off), otherwise out at 15:00. In the 422 test trades only one reached +15%; targets of 1% to 12% all earned less than none.
+- Capital protection: once its recorded trades have lost Rs 7,000 from their best point (`ai_max_fall`), it stops trading and only records prices.
+- Exits learned from data were tried with the past only (learn on earlier years, trade the next one). Targets and stops sized to each share's normal daily move, and AI exits re-checked every half hour, all did worse over 2021-26 than the plain rules, so they are not used.
 - It cannot trade real money. The code refuses.
 - Every Friday it sends a weekly report. Send `/week` for one at any time.
 - It needs two packages: `python -m pip install numpy pandas` (start.bat does this).

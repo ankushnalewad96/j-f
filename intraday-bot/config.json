@@ -38,6 +38,7 @@
   "ai_order_value": 40000,
   "ai_stop_pct": 3.0,
   "ai_target_pct": 15.0,
+  "ai_max_fall": 7000,
   "invest_budget": 100000,
   "invest_weights": {
     "NIFTYBEES": 0.5,
