@@ -83,6 +83,7 @@ class Config:
     vwap_stop_pct: float = 2.0
     ai_order_value: float = 40000     # rupees per AI trade
     ai_stop_pct: float = 3.0
+    ai_target_pct: float = 15.0       # take the profit at once; 0 = no target
     record: bool = True           # save live queues, news and options data in ./recordings
     # monthly strong-stocks strategy, paper only, runs beside the intraday one
     momentum: bool = True
@@ -161,6 +162,8 @@ class Config:
                 self.brokerage_pct >= 0 and self.brokerage_cap >= 0,
             "ai must be auto or off": self.ai in ("auto", "off"),
             "strategy must be ai, vwap or breakout": self.strategy in ("ai", "vwap", "breakout"),
+            "ai_target_pct must be 0 (off) or at least 1":
+                self.ai_target_pct == 0 or self.ai_target_pct >= 1,
             "ai_order_value must be positive and ai_stop_pct between 0 and 5":
                 self.ai_order_value > 0 and 0 < self.ai_stop_pct <= 5,
             "vwap_time must be a candle end between 9:30 and last_entry":
@@ -887,12 +890,15 @@ class Engine:
                 return self.exit(p, price, "stop-loss (chased)")
             return
         p.best = max(p.best, price) if sg > 0 else min(p.best, price)
-        if p.hold:
-            return
-        t1, t2 = p.entry + sg * cfg.target1_r * p.risk, p.entry + sg * cfg.target2_r * p.risk
-
         def at(level):      # a backtest bar jumps past the level; fill at the level
             return level if self.broker.simulated and self.broker.intrabar else price
+
+        if p.hold:
+            goal = p.entry * (1 + sg * cfg.ai_target_pct / 100)
+            if cfg.strategy == "ai" and cfg.ai_target_pct and sg * (price - goal) >= 0:
+                return self.exit(p, at(goal), "target")
+            return
+        t1, t2 = p.entry + sg * cfg.target1_r * p.risk, p.entry + sg * cfg.target2_r * p.risk
 
         if not p.booked and sg * (price - t1) >= 0:
             part = int(p.qty * cfg.book_fraction)
@@ -986,7 +992,8 @@ class Engine:
             return self.exit(p, price, "no stop-loss")
         self.save()
         notify(f"[{self.mode}] {s.side} {p.qty} {s.symbol} @ {p.entry:.2f} | stop {p.stop:.2f} | "
-               + ("hold to square-off" if p.hold else
+               + ((f"take profit at {p.entry * (1 + sign * cfg.ai_target_pct / 100):.2f}, or close at square-off"
+                   if cfg.strategy == "ai" and cfg.ai_target_pct else "hold to square-off") if p.hold else
                   f"target {p.entry + sign * cfg.target1_r * p.risk:.2f}"), quiet=self.quiet)
 
     # clock ---------------------------------------------------------------
@@ -1352,7 +1359,7 @@ def rules_id(cfg) -> str:
     """The model only fits the trading rules it was trained with."""
     skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
             "max_trades_per_day", "max_daily_loss_pct", "invest_budget", "invest_weights",
-            "momentum", "momentum_budget", "momentum_small", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
+            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
     return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
 
 

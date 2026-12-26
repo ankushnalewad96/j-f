@@ -333,6 +333,12 @@ class CombinedAI(unittest.TestCase):
     def test_one_trade_fixed_size(s):
         e = s.run_day(0.01); s.assertEqual((e.entries, e.pos), (1, {})); t = e.trades[0]
         s.assertTrue(38000 < t["qty"] * t["entry"] <= 40100, t)
+    def test_takes_big_profit_at_once(s):
+        for side, sg in (("BUY", 1), ("SELL", -1)):
+            for goal, move, open_ in ((15, .149, True), (15, .151, False), (0, .3, True)):
+                c = b.replace(s.cfg, ai_target_pct=goal); e = b.Engine(c, b.PaperBroker(c), None, "paper", True); e.day = s.day; e.clock = datetime.combine(s.day, b.dtime(11)); x = c.symbols[0]
+                e.enter(b.Signal(x, side, 800, 24, 5, True, 40000)); p = e.pos[x]; e.manage(x, p.entry * (1 + sg * move)); s.assertEqual(x in e.pos, open_, (side, goal, move))
+                if not open_: s.assertEqual(e.trades[0]["reason"], "target"); s.assertGreater(e.realised, 5500)
     def test_silent_when_weak(s): e = s.run_day(1e9); s.assertEqual(e.entries, 0); s.assertEqual(len(s.b.done), 8); s.assertTrue(s.b.best[1])
     def test_never_live(s):
         with mock.patch.object(b, "broker_client", lambda *a, **k: None), mock.patch.object(b, "HERE", Path(tempfile.mkdtemp())), mock.patch.object(b, "STOP_FILE", Path("/nonexistent/x")):
