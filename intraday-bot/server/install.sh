@@ -12,7 +12,7 @@ python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "Python 
 
 id tradebot >/dev/null 2>&1 || useradd --system --home-dir "$DEST" --shell /usr/sbin/nologin tradebot
 mkdir -p "$DEST"
-cp "$SRC/intraday_bot.py" "$SRC/upstox_api.py" "$SRC/learner.py" "$SRC/invest.py" "$SRC/brain.py" "$SRC/recorder.py" "$SRC/collector.py" "$SRC/features5.py" "$SRC/brain_model.json" "$SRC/test_bot.py" "$DEST/"
+cp "$SRC/intraday_bot.py" "$SRC/upstox_api.py" "$SRC/learner.py" "$SRC/invest.py" "$SRC/brain.py" "$SRC/recorder.py" "$SRC/collector.py" "$SRC/momentum.py" "$SRC/features5.py" "$SRC/brain_model.json" "$SRC/test_bot.py" "$DEST/"
 [ -f "$DEST/config.json" ] || cp "$SRC/config.json" "$DEST/"      # keep your settings on update
 chown -R tradebot:tradebot "$DEST"
 [ -f "$ENV" ] || install -m 600 "$SRC/server/bot.env.example" "$ENV"

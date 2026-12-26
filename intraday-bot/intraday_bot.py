@@ -84,6 +84,9 @@ class Config:
     ai_order_value: float = 40000     # rupees per AI trade
     ai_stop_pct: float = 3.0
     record: bool = True           # save live queues, news and options data in ./recordings
+    # monthly strong-stocks strategy, paper only, runs beside the intraday one
+    momentum: bool = True
+    momentum_budget: float = 100000
     # Nifty + gold strategy
     invest_budget: float = 100000
     invest_weights: dict = field(default_factory=lambda: {"NIFTYBEES": 0.5, "GOLDBEES": 0.5})
@@ -147,6 +150,7 @@ class Config:
     def validate(self):
         checks = {
             "broker must be upstox or zerodha": self.broker in ("upstox", "zerodha"),
+            "momentum_budget must be at least 40000": self.momentum_budget >= 40000,
             "invest_budget must be positive": self.invest_budget > 0,
             "invest_weights must be positive and add up to 1":
                 bool(self.invest_weights) and min(self.invest_weights.values()) > 0
@@ -1347,7 +1351,7 @@ def rules_id(cfg) -> str:
     """The model only fits the trading rules it was trained with."""
     skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
             "max_trades_per_day", "max_daily_loss_pct", "invest_budget", "invest_weights",
-            "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
+            "momentum", "momentum_budget", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
     return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
 
 
@@ -1630,6 +1634,46 @@ def weekly_report(cfg, mode: str, today: date) -> str:
                else "50 trades reached: time to judge it."))
 
 
+def strong_stocks(cfg):
+    from momentum import Momentum
+    return Momentum(HERE, cfg.momentum_budget, notify, IST)
+
+
+def full_report(cfg, mode: str, today: date) -> str:
+    text = weekly_report(cfg, mode, today)
+    if cfg.momentum and cfg.broker == "upstox":
+        try:
+            text += "\n\n" + strong_stocks(cfg).status(broker_client(cfg, trading=False))
+        except (Exception, SystemExit) as e:
+            text += f"\n\nStrong stocks: prices are not available right now ({e})."
+    return text
+
+
+def momentum_loop(cfg):
+    """Runs beside the intraday strategy. Checks once a month, on paper only."""
+    tries, day = 0, None
+    while True:
+        now = now_ist()
+        if day != now.date():
+            tries, day = 0, now.date()
+        if (tries < 3 and now.weekday() < 5 and dtime(10, 5) <= now.time() < dtime(14, 30)
+                and not STOP_FILE.exists()):
+            tries += 1
+            try:
+                m = strong_stocks(cfg)
+                if m.due(day):
+                    log.info("Strong stocks: monthly check started")
+                    m.run(broker_client(cfg, trading=False), day)
+                tries = 3
+            except (Exception, SystemExit) as e:
+                log.warning("strong stocks: %s", e)
+                if tries == 3:
+                    notify(f"[paper] Strong stocks: today's check failed ({e}). "
+                           "Trying again on the next trading day.", logging.ERROR)
+                time.sleep(600)
+        time.sleep(30)
+
+
 class Phone:
     """Telegram control. Listens only to your own chat; needs no open ports."""
 
@@ -1674,7 +1718,7 @@ class Phone:
             CURRENT["yes"] = time.time()
             return "Approved. Placing the orders." if CURRENT.get("plan") else "Nothing is waiting for approval."
         if cmd == "/week":
-            return weekly_report(self.cfg, self.mode, now_ist().date())
+            return full_report(self.cfg, self.mode, now_ist().date())
         if cmd == "/login":
             return self.ask_login()
         if text.strip().startswith("http") and ("code=" in text or "request_token=" in text):
@@ -1857,6 +1901,8 @@ def cmd_serve(cfg, args):
     if strategy not in ("invest", "intraday"):
         raise SystemExit("BOT_STRATEGY must be invest or intraday.")
     notify(f"Server started: {strategy} strategy, {mode} mode.")
+    if cfg.momentum and cfg.broker == "upstox":
+        threading.Thread(target=momentum_loop, args=(cfg,), daemon=True).start()
     if strategy == "invest":
         return serve_invest(cfg, mode, phone)
     needs_login = mode == "live" or cfg.broker != "upstox" \
@@ -1869,7 +1915,7 @@ def cmd_serve(cfg, args):
         if now.weekday() == 4 and now.time() >= dtime(15, 20) and reported != today:
             reported = today
             try:
-                notify(weekly_report(cfg, mode, today))
+                notify(full_report(cfg, mode, today))
             except Exception as e:
                 log.warning("weekly report failed: %s", e)
         if cfg.strategy != "ai" and cfg.ai == "auto" and studied != today and (now.weekday() > 4 or now.time() >= dtime(16, 0)) \

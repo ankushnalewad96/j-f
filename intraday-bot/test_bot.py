@@ -391,6 +391,51 @@ class Collecting(unittest.TestCase):
     def test_thread_stops(s): c = s.col(); c.start(); time.sleep(.3); c.close(); s.assertFalse(c.thread.is_alive())
 
 
+@unittest.skipUnless(HAVE, "needs numpy and pandas")
+class StrongStocks(unittest.TestCase):
+    TODAY = date(2026, 1, 5)
+    class Api:
+        def __init__(a, today): a.today, a.names, a.keys, a.split, a.locked, a.down, a.calls = today, {}, {}, {}, set(), False, 0
+        def instruments(a, e):
+            out = [(f"NSE_EQ|INE{i:03}", f"S{i:03}") for i in range(180)] + [("NSE_EQ|INF001", "LIQUIDBEES")] + [("NSE_EQ|INE900", "RELIANCE")]
+            a.names = dict(out); a.keys = {v: k for k, v in out}; return [dict(instrument_token=k, tradingsymbol=v) for k, v in out]
+        def price(a, sym, d):
+            i = 90 if sym == "RELIANCE" else 0 if sym == "LIQUIDBEES" else int(sym[1:]); n = (d - date(2024, 1, 1)).days
+            return 200 * (1 + (i - 90) * 1e-5) ** n * (1 + .004 * ((n * 7 + i) % 5 - 2)) / a.split.get(sym, 1)
+        def daily(a, k, s, e):
+            a.calls += 1
+            if a.down: raise ConnectionError("down")
+            ds = [s + timedelta(days=x) for x in range((e - s).days + 1)]; return [dict(date=datetime.combine(d, b.OPEN), close=a.price(a.names[k], d), volume=1e5 + int(k[-3:])) for d in ds if d.weekday() < 5]
+        def raw_quotes(a, ks):
+            t = str(int(datetime.combine(a.today, b.OPEN).replace(tzinfo=b.IST).timestamp() * 1000))
+            return {k: dict(instrument_token=k, last_price=26000 if "INDEX" in k else a.price(a.names[k], a.today), volume=1e5, last_trade_time=t, upper_circuit_limit=1 if a.names.get(k) in a.locked else 1e9, lower_circuit_limit=0) for k in ks}
+    def go(s, m, a, day):
+        import momentum
+        a.today = day
+        class Now(datetime):
+            @classmethod
+            def now(c, tz=None): return datetime.combine(day, b.dtime(10, 10)).replace(tzinfo=tz)
+        with mock.patch.object(momentum, "datetime", Now), mock.patch.object(momentum.time, "sleep"): return m.run(a, day)
+    def new(s, d): import momentum; return momentum.Momentum(d, 100000, s.said.append, b.IST)
+    def setUp(s): s.said = []; s.dir = Path(tempfile.mkdtemp()); s.a = s.Api(s.TODAY)
+    def test_buys_strongest_ten_once(s):
+        s.a.locked = {"S179"}; s.assertTrue(s.go(s.new(s.dir), s.a, s.TODAY)); m = s.new(s.dir); s.assertEqual(len(m.s["held"]), 10)
+        s.assertNotIn("S179", m.s["held"]); s.assertNotIn("LIQUIDBEES", m.s["held"]); s.assertTrue(all(int(x[1:]) > 160 for x in m.s["held"]), m.s["held"])
+        s.assertGreaterEqual(m.s["cash"], 0); s.assertLess(m.s["cash"], 6000); n = s.a.calls; s.go(m, s.a, date(2026, 1, 6)); s.assertEqual(s.a.calls, n)
+        t = m.status(s.a); s.assertIn("The same money in Nifty: \u20b9100,000", t)
+    def test_next_month_keeps_winners(s): m = s.new(s.dir); s.go(m, s.a, s.TODAY); h = set(m.s["held"]); s.go(m, s.a, date(2026, 2, 2)); s.assertEqual(set(m.s["held"]), h); s.assertIn("No changes", s.said[-1])
+    def test_sells_dropout(s):
+        m = s.new(s.dir); s.go(m, s.a, s.TODAY); h = m.s["held"]; x = next(iter(h)); h["S005"] = h.pop(x); h["S005"].update(ref_close=s.a.price("S005", date(2026, 1, 2)), ref_day="2026-01-02"); s.go(m, s.a, date(2026, 2, 2)); s.assertNotIn("S005", m.s["held"]); s.assertEqual(len(m.s["held"]), 10)
+    def test_split(s):
+        m = s.new(s.dir); s.go(m, s.a, s.TODAY); x = next(iter(m.s["held"])); q = m.s["held"][x]["qty"]; s.a.split[x] = 5; s.go(m, s.a, date(2026, 2, 2)); s.assertEqual(m.s["held"][x]["qty"], q * 5); s.assertIn("split or bonus", " ".join(s.said))
+    def test_holiday_and_failure_change_nothing(s):
+        m = s.new(s.dir); s.a.down = True
+        with s.assertRaises(RuntimeError): s.go(m, s.a, s.TODAY)
+        s.assertEqual((m.s["held"], m.s["month"]), ({}, "")); s.a.down = False
+        import momentum
+        with mock.patch.object(momentum.Momentum, "live", lambda *a: {}): s.assertFalse(m.run(s.a, s.TODAY))
+
+
 class Weekly(unittest.TestCase):
     def test_report(s):
         d = Path(tempfile.mkdtemp()); cfg = b.Config(strategy="ai")

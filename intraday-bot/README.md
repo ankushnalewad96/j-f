@@ -33,6 +33,19 @@ In live mode it sends the exact orders to Telegram and places them only after yo
 
 If it says an order is unclear, look up what really traded in the Upstox app and run `python intraday_bot.py resolve --qty UNITS --price PRICE`.
 
+# The monthly strong-stocks strategy
+
+Runs beside the intraday bot, on paper only, with a pretend Rs 1,00,000. On the first trading day of each month, after 10:05, it ranks the 200 most traded NSE shares by how strongly and steadily they rose over 6 and 12 months, and holds the best 10. A share is sold only when it falls out of the top 30. Everything else is left alone.
+
+| Historical test, after costs | A year, 2010-18 | A year, 2019-Oct 2026 | Worst fall |
+|---|---|---|---|
+| Strong stocks | 18.2% | 34.0% | about -43% |
+| Nifty 500, without dividends | 8.6% | 11.9% | -38% |
+
+Do not expect these returns. The price history leaves out companies that were delisted, this rule was picked after seeing how several did in both periods, and 2019-26 was an unusually good time for it. Published momentum index funds, which follow a similar idea, did far worse than this in the last few years. It can halve your money.
+
+Progress is in the Friday report and `/week`, next to what the same money in the Nifty would have made. Turn it off with `"momentum": false`.
+
 # The intraday strategy
 
 The bot has three intraday strategies, set by `"strategy"` in `config.json`. **None has been shown to make money after charges. Use paper mode.**

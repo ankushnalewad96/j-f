@@ -152,6 +152,13 @@ class Upstox:
                     close=r[4], volume=r[5]) for r in rows]
         return sorted(out, key=lambda r: r["date"])
 
+    def daily(self, token, start, end) -> list:
+        key = urllib.parse.quote(token, safe="")
+        url = f"{API}/v3/historical-candle/{key}/days/1/{end:%Y-%m-%d}/{start:%Y-%m-%d}"
+        rows = (self._call("GET", url) or {}).get("candles") or []
+        return [dict(date=datetime.fromisoformat(r[0]), close=float(r[4]), volume=float(r[5] or 0))
+                for r in rows]
+
     # orders --------------------------------------------------------------
     @staticmethod
     def _order(o: dict) -> dict:
