@@ -39,6 +39,9 @@
   "ai_stop_pct": 3.0,
   "ai_target_pct": 15.0,
   "ai_max_fall": 7000,
+  "direct": true,
+  "direct_stop_pct": 1.5,
+  "direct_target_pct": 10.0,
   "invest_budget": 100000,
   "invest_weights": {
     "NIFTYBEES": 0.5,

@@ -66,6 +66,18 @@ Progress is in the Friday report and `/week`, next to what the same money in the
 
 The bot has three intraday strategies, set by `"strategy"` in `config.json`. **None has been shown to make money after charges. Use paper mode.**
 
+## Direct statistics, paper only
+
+A second pretend account beside the AI. Nothing in it is learned. At 10:00 it reads 12 trend indicators for the 33 shares, divides each by its own normal size and averages them. It trades the share with the strongest trend, up or down, if 80% of the indicators agree and the trend is stronger than on two out of three normal days. Rs 40,000 a trade, 1.5% stop, profit taken at +10%, out at 15:00. Messages are marked `[paper-direct]`.
+
+| Rs 40,000 a trade, zero brokerage | 2015-17 | 2018-20 | 2021-23 | 2024-Oct 2026 | Trades | Worst fall |
+|---|---|---|---|---|---|---|
+| Direct statistics | +19,787 | +13,887 | +10,586 | +12,989 | 856 | -6,781 |
+| Without its best share, ADANIENT | +16,994 | +13,234 | +2,845 | +6,396 | 831 | -10,281 |
+| With Upstox brokerage | +8,317 | +5,863 | +627 | +2,039 | 856 | -12,103 |
+
+March 2020 to June 2021 is left out. The stop and target were chosen on 2021-23. The idea of trading only the strongest third of days came after many other ideas had been tried on 2021-26, and the 33 shares are today's large companies, so expect less than this. 2022 and 2025 lost money. Turn it off with `"direct": false`.
+
 ## Default: the combined AI (`"ai"`), paper only
 
 - At eight times a day, 10:00 to 13:30, it reads 61 indicators for 33 large stocks: classic ones (RSI, MACD, Bollinger, ADX, Ichimoku, VWAP) and mathematical ones (volatility, entropy, Markov probabilities, Kalman filter, wavelets, Fourier, mean reversion, principal components).

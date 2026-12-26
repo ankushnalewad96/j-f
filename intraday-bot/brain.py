@@ -74,8 +74,8 @@ class Brain:
         self.days = full[-HISTORY_DAYS:]
         log.info("AI: %d past days loaded", len(self.days))
 
-    def strongest(self, data: dict, slot: int):
-        """(score, symbol, last close) of the strongest stock after candle number `slot`."""
+    def indicators(self, data: dict, slot: int):
+        """(indicator tables, today's candles, which stocks have complete prices)"""
         np = self.np
         now = np.full((CANDLES, len(self.symbols), 5), np.nan)
         for j, s in enumerate(self.symbols):
@@ -93,9 +93,14 @@ class Brain:
         o, h, l, c, ok = self.f5.adjust(*(x[..., i] for i in range(4)))
         with np.errstate(all="ignore"):
             f = self.f5.build(o, h, l, c, x[..., 4], last_only=True)
+        return f, now, np.isfinite(now[slot, :, 3]) & np.isfinite(now[0, :, 3]) & ok[-1]
+
+    def strongest(self, data: dict, slot: int):
+        """(score, symbol, last close) of the strongest stock after candle number `slot`."""
+        np = self.np
+        f, now, fresh = self.indicators(data, slot)
         rows = np.stack([f[n][slot] for n in self.m["names"]], 1)
         s = self.score(rows)
-        fresh = np.isfinite(now[slot, :, 3]) & np.isfinite(now[0, :, 3]) & ok[-1]
         s = np.where(fresh, s, 0.0)
         j = int(np.argmax(np.abs(s)))
         return float(s[j]), self.symbols[j], float(now[slot, j, 3]) if fresh[j] else 0.0

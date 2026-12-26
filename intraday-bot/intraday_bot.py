@@ -87,6 +87,9 @@ class Config:
     ai_max_fall: float = 7000         # rupees lost from the best point: the AI stops trading
     record: bool = True           # save live queues, news and options data in ./recordings
     # monthly strong-stocks strategy, paper only, runs beside the intraday one
+    direct: bool = True               # fixed statistics beside the AI, paper only, see direct.py
+    direct_stop_pct: float = 1.5
+    direct_target_pct: float = 10.0
     momentum: bool = True
     momentum_budget: float = 100000
     momentum_small: bool = True
@@ -163,6 +166,9 @@ class Config:
                 self.brokerage_pct >= 0 and self.brokerage_cap >= 0,
             "ai must be auto or off": self.ai in ("auto", "off"),
             "strategy must be ai, vwap or breakout": self.strategy in ("ai", "vwap", "breakout"),
+            "direct_stop_pct must be between 0 and 5": 0 < self.direct_stop_pct <= 5,
+            "direct_target_pct must be 0 (off) or at least 1":
+                self.direct_target_pct == 0 or self.direct_target_pct >= 1,
             "ai_max_fall must be positive": self.ai_max_fall > 0,
             "ai_target_pct must be 0 (off) or at least 1":
                 self.ai_target_pct == 0 or self.ai_target_pct >= 1,
@@ -1025,7 +1031,7 @@ class Engine:
             hit = self.brain.decide(self.data, now, self.grace)
             if hit and (hit[0] > 0 or self.cfg.allow_short):
                 score, sym, px = hit
-                notify(f"[{self.mode}] AI: {'BUY' if score > 0 else 'SELL'} {sym}, strength "
+                notify(f"[{self.mode}] {'Direct statistics' if self.mode == DIRECT else 'AI'}: {'BUY' if score > 0 else 'SELL'} {sym}, strength "
                        f"{abs(score):.1f} (needs {self.brain.m['threshold']:.1f})", quiet=self.quiet)
                 found.append(Signal(sym, "BUY" if score > 0 else "SELL", px,
                                     px * self.cfg.ai_stop_pct / 100, abs(score), True,
@@ -1361,7 +1367,7 @@ def rules_id(cfg) -> str:
     """The model only fits the trading rules it was trained with."""
     skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
             "max_trades_per_day", "max_daily_loss_pct", "invest_budget", "invest_weights",
-            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "ai_max_fall", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
+            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "ai_max_fall", "direct", "direct_stop_pct", "direct_target_pct", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
     return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
 
 
@@ -1474,7 +1480,7 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     now = now_ist()
     if now.time() >= hhmm(cfg.square_off):
         raise SystemExit("Too late: past today's square-off time.")
-    brain = None
+    brain = second = None
     if cfg.strategy == "ai":
         if live:
             raise SystemExit("The combined AI is for paper trading only. It has not proved itself "
@@ -1509,14 +1515,12 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
         if brain.age_days(now.date()) > 365:
             notify("The AI learned more than a year ago. It should be trained again.", logging.WARNING)
         eng.brain = brain
-        lost = worst_fall(trades_file(HERE, eng.mode, cfg))
-        if lost >= cfg.ai_max_fall:
-            brain.m["threshold"] = float("inf")     # keeps recording prices, takes no trades
-            notify(f"[{eng.mode}] Capital protection: the AI has lost \u20b9{lost:,.0f} from its best point. "
-                   f"The limit is \u20b9{cfg.ai_max_fall:,.0f}, so it takes no more trades. "
-                   "Prices are still being recorded.", logging.WARNING)
+        protect_capital(eng)
+        second = direct_engine(cfg, eng) if cfg.direct else None
         now = eng.clock = now_ist()     # loading takes about half a minute
     eng.restore(now.date())
+    if second:
+        second.restore(now.date())
     if live and cfg.ai == "auto" and not passed:    # still look after open positions
         eng.halt(about)
     backfill(k, ins, eng, now)
@@ -1531,7 +1535,8 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
         extra = Collector(k, tokens, HERE / "recordings", IST)
         extra.start()
     ws = start_feed(cfg, k, tokens, q.put)
-    CURRENT["engine"] = eng
+    CURRENT.update(engine=eng, second=second)
+    engines = [eng] + ([second] if second else [])
     began = time.monotonic()
 
     volume: dict = {}
@@ -1561,7 +1566,7 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
                     volume[sym], heard[sym] = v, time.monotonic()
                     fresh.add(sym)
                 # Feed silent while holding a position: ask for the price directly.
-                stale = [s for s in eng.pos if time.monotonic() - heard[s] > cfg.stale_data_s]
+                stale = [s for s in {s for e in engines for s in e.pos} if time.monotonic() - heard[s] > cfg.stale_data_s]
                 if stale and time.monotonic() - last_rest > 3:
                     last_rest = time.monotonic()
                     for name, r in k.ltp([f"NSE:{s}" for s in stale]).items():
@@ -1572,13 +1577,19 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
                     if s in eng.pos:
                         eng.manage(s, eng.data[s].last_price)
                 eng.step(now)
+                if second:
+                    run_second(second, now, fresh)
                 if (not eng.halted and not eng.pos and not any(heard.values())
                         and now.time() >= dtime(9, 45) and time.monotonic() - began > 600):
                     eng.halt("no live prices, so the market is probably closed today")
                 if stop_file.exists():
                     eng.halt("STOP file")
                     eng.exit_all("manual stop")
-                if eng.halted and not eng.pos and not eng.stopped:
+                if second and eng.halted and eng.halted != "daily loss limit" and not second.halted:
+                    second.halt(eng.halted)     # square-off, STOP file, closed market, repeated errors
+                    second.exit_all(eng.halted)
+                if eng.halted and not eng.pos and not eng.stopped and not (
+                        second and (second.pos or not second.halted)):
                     break
                 if eng.halted and all(p.frozen for p in eng.pos.values()) \
                         and now.time() >= CLOSE:
@@ -1598,13 +1609,15 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
                     eng.exit_all("repeated errors")
                 time.sleep(min(errors, 5))
     except KeyboardInterrupt:
-        eng.halt("Ctrl+C")
-        eng.exit_all("manual stop")
+        for e in engines:
+            e.halt("Ctrl+C")
+            e.exit_all("manual stop")
     try:
         ws.close()
     except Exception:
         pass
     CURRENT.pop("engine", None)
+    CURRENT.pop("second", None)
     if rec:
         k.recorder = None       # nothing more is added while the last block is written
         extra.close()
@@ -1615,9 +1628,50 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     left = f" STILL OPEN, CHECK YOUR BROKER APP: {', '.join(eng.pos)}" if eng.pos else ""
     notify(f"[{eng.mode}] Finished ({eng.halted}). Day net ₹{eng.realised:+.0f} "
            f"in {eng.entries} trades.{left}", logging.CRITICAL if left else logging.INFO)
+    if second:
+        notify(f"[{second.mode}] Day net \u20b9{second.realised:+.0f} in {second.entries} trades."
+               + ("" if second.entries else f" Strongest was {second.brain.best[1] or 'nothing'} at "
+                  f"{abs(second.brain.best[0]):.2f}, and it needs {second.brain.m['threshold']:.2f}."))
 
 
 # ───────────────────────────── server mode ─────────────────────────────
+DIRECT = "paper-direct"      # name in messages and files of the second paper account
+
+
+def protect_capital(eng):
+    """No new trades once the recorded trades have fallen too far from their best total."""
+    lost, limit = worst_fall(trades_file(HERE, eng.mode, eng.cfg)), eng.cfg.ai_max_fall
+    if lost >= limit:
+        eng.brain.m["threshold"] = float("inf")     # keeps recording prices, takes no trades
+        notify(f"[{eng.mode}] Capital protection: down \u20b9{lost:,.0f} from the best point. "
+               f"The limit is \u20b9{limit:,.0f}, so it takes no more trades. "
+               "Prices are still being recorded.", logging.WARNING)
+
+
+def direct_engine(cfg, first):
+    """A second paper account on the same prices, trading fixed statistics instead of the AI."""
+    from direct import Direct
+    c = replace(cfg, ai_stop_pct=cfg.direct_stop_pct, ai_target_pct=cfg.direct_target_pct)
+    e = Engine(c, PaperBroker(c), HERE, DIRECT)
+    e.data, e.clock, e.grace = first.data, first.clock, first.grace      # one set of prices
+    e.brain = Direct(HERE / "direct_stats.json", first.brain)
+    if e.brain.age_days(first.clock.date()) > 365:
+        notify("The normal sizes in direct_stats.json are over a year old.", logging.WARNING)
+    protect_capital(e)
+    return e
+
+
+def run_second(e, now, fresh):
+    """An error here must never disturb the first strategy."""
+    try:
+        for s in fresh:
+            if s in e.pos:
+                e.manage(s, e.data[s].last_price)
+        e.step(now)
+    except Exception:
+        log.exception("direct statistics: error")
+
+
 def worst_fall(file: Path) -> float:
     """Biggest drop, in rupees, from the best total so far. Counts all recorded trades."""
     total = best = fall = 0.0
@@ -1655,9 +1709,16 @@ def weekly_report(cfg, mode: str, today: date) -> str:
                 f"fees \u20b9{fees:,.0f}\n  Result {rupees(net)}  ({label} "
                 f"{rupees(net + fees - zero)})")
     week = [r for r in rows if monday <= date.fromisoformat(r["date"]) <= today]
-    return (f"[{mode}] Weekly report, {today:%d %b %Y}\n{total(week, 'This week')}\n"
+    days = ""
+    for r in week:
+        a, z = ("bought", "sold") if r["side"] == "BUY" else ("sold", "bought")
+        net = float(r["net"])
+        days += (f"  {date.fromisoformat(r['date']):%a %d %b} {r['symbol']}: {a} {float(r['entry']):.2f}, "
+                 f"{z} {float(r['exit']):.2f}, {r['qty']} shares: {'+' if net >= 0 else '-'}\u20b9{abs(net):,.0f}\n")
+    title = {DIRECT: "Direct statistics", "paper": "Intraday AI" if cfg.strategy == "ai" else ""}.get(mode, "")
+    return (f"[{mode}] {title + ': ' if title else ''}Weekly report, {today:%d %b %Y}\n{total(week, 'This week')}\n{days}"
             f"{total(rows, 'Since the start')}\n"
-            + ("Pretend money. " if mode == "paper" else "")
+            + ("Pretend money. " if mode != "live" else "")
             + (f"{len(rows)} of 50 trades needed for a fair verdict." if len(rows) < 50
                else "50 trades reached: time to judge it."))
 
@@ -1672,6 +1733,8 @@ def strong_stocks(cfg) -> list:
 
 def full_report(cfg, mode: str, today: date) -> str:
     text = weekly_report(cfg, mode, today)
+    if cfg.direct and cfg.strategy == "ai" and mode == "paper":
+        text += "\n\n" + weekly_report(cfg, DIRECT, today)
     try:
         plans = strong_stocks(cfg)
         api = broker_client(cfg, trading=False) if plans else None
@@ -1733,10 +1796,13 @@ class Phone:
         if not eng:
             return f"{self.mode}: not trading right now." + (
                 " Stopped: send /start to allow trading." if STOP_FILE.exists() else "")
-        rows = [f"{p.side} {p.qty} {p.symbol} @ {p.entry:.2f}, stop {p.stop:.2f}"
-                for p in list(eng.pos.values())] or ["No open positions"]
-        return "\n".join([f"{self.mode}: day \u20b9{eng.day_pnl():+.0f}, {eng.entries} trades",
-                          *rows] + ([f"No new entries: {eng.halted}"] if eng.halted else []))
+        out = []
+        for e in filter(None, (eng, CURRENT.get("second"))):
+            out.append(f"{e.mode}: day \u20b9{e.day_pnl():+.0f}, {e.entries} trades")
+            out += [f"{p.side} {p.qty} {p.symbol} @ {p.entry:.2f}, stop {p.stop:.2f}"
+                    for p in list(e.pos.values())] or ["No open positions"]
+            out += [f"No new entries: {e.halted}"] if e.halted else []
+        return "\n".join(out)
 
     def handle(self, text: str, age: float) -> str:
         cmd = text.strip().split()[0].lower() if text.strip() else ""

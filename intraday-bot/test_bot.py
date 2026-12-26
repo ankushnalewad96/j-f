@@ -333,6 +333,34 @@ class CombinedAI(unittest.TestCase):
     def test_one_trade_fixed_size(s):
         e = s.run_day(0.01); s.assertEqual((e.entries, e.pos), (1, {})); t = e.trades[0]
         s.assertTrue(38000 < t["qty"] * t["entry"] <= 40100, t)
+    def direct(s, folder=None):
+        first = b.Engine(s.cfg, b.PaperBroker(s.cfg), None, "paper", True); first.brain = s.b; first.clock = datetime.combine(s.day, b.OPEN)
+        with mock.patch.object(b, "trades_file", lambda *a: Path("/nonexistent/x")): e = b.direct_engine(s.cfg, first)
+        e.folder, e.quiet, e.day = folder, True, s.day; return first, e
+    def test_direct_score(s):
+        import numpy as np
+        d = s.direct()[1].brain; z = np.array(d.m["size"]); x = np.stack([z * 2, -z * 3, z * np.r_[np.ones(9), -np.ones(3)], z * 99, z * np.nan])
+        s.assertEqual([round(float(v), 3) for v in d.score(x)], [2, -3, 0, 4, 0])
+    def test_direct_trades_once_beside_ai(s):
+        first, e = s.direct(); s.b.m["threshold"] = 1e9; e.brain.m["threshold"] = .01
+        bars = {x: b.synthetic_day(s.day, 99 + i, 500) for i, x in enumerate(s.b.symbols)}; first.day = s.day; seen = []
+        for m in range(350):
+            t = bars["TCS"][m].start + timedelta(minutes=1); first.clock = e.clock = t - timedelta(minutes=1)
+            for x, cs in bars.items(): first.data[x].add(cs[m].start, cs[m].close, cs[m].volume)
+            first.step(t); b.run_second(e, t, list(bars)); seen += [(t.time(), p.stop, p.entry) for p in e.pos.values()][:1] if not seen else []
+        s.assertEqual((first.entries, e.entries, e.pos), (0, 1, {})); s.assertEqual(seen[0][0], b.dtime(10)); s.assertAlmostEqual(abs(seen[0][1] / seen[0][2] - 1), .015, 3)
+    def test_direct_error_is_contained(s):
+        e = s.direct()[1]; e.brain.decide = lambda *a: 1 / 0
+        with mock.patch.object(b.log, "exception") as x: b.run_second(e, datetime.combine(s.day, b.dtime(10)), [])
+        x.assert_called_once()
+    def test_capital_protection(s):
+        e = s.direct()[1]; f = Path(tempfile.mkdtemp()) / "t.csv"; f.write_text("net\n-6999\n"); keep = e.brain.m["threshold"]
+        with mock.patch.object(b, "trades_file", lambda *a: f):
+            b.protect_capital(e); s.assertEqual(e.brain.m["threshold"], keep); f.write_text("net\n-7001\n"); b.protect_capital(e); s.assertEqual(e.brain.m["threshold"], float("inf"))
+    def test_day_lines(s):
+        d = Path(tempfile.mkdtemp()); (d / "trades_paper_ai.csv").write_text("date,time,symbol,side,qty,entry,exit,charges,net,reason\n2026-01-05,15:00:00,TCS,SELL,10,500,490,2,98,square-off\n2026-01-06,15:00:00,ITC,BUY,10,400,395,2,-52,stop-loss\n")
+        with mock.patch.object(b, "HERE", d): t = b.weekly_report(b.Config(strategy="ai"), "paper", date(2026, 1, 9))
+        s.assertIn("Mon 05 Jan TCS: sold 500.00, bought 490.00, 10 shares: +\u20b998", t); s.assertIn("Tue 06 Jan ITC: bought 400.00, sold 395.00, 10 shares: -\u20b952", t)
     def test_worst_fall(s):
         f = Path(tempfile.mkdtemp()) / "t.csv"; s.assertEqual(b.worst_fall(f), 0)
         f.write_text("date,net\n" + "".join(f"2026-01-0{i + 1},{v}\n" for i, v in enumerate((1000, -3000, 500, -5000, 9000)))); s.assertEqual(b.worst_fall(f), 7500)
