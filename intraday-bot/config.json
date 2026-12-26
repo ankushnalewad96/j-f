@@ -31,10 +31,12 @@
     "DRREDDY",
     "CIPLA"
   ],
-  "strategy": "vwap",
+  "strategy": "ai",
   "vwap_time": "11:30",
   "vwap_distance_pct": 0.8,
   "vwap_stop_pct": 2.0,
+  "ai_order_value": 40000,
+  "ai_stop_pct": 3.0,
   "invest_budget": 100000,
   "invest_weights": {
     "NIFTYBEES": 0.5,

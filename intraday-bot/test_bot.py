@@ -299,6 +299,58 @@ class Vwap(unittest.TestCase):
         s.assertEqual(b.run_day(b.Config(symbols=list(bars)), bars).entries, 0)
 
 
+try:
+    import numpy, pandas; HAVE = True
+except ImportError: HAVE = False
+
+
+@unittest.skipUnless(HAVE, "needs numpy and pandas")
+class CombinedAI(unittest.TestCase):
+    def setUp(s):
+        from brain import Brain
+        s.b = Brain(b.HERE / "brain_model.json"); s.day = date(2026, 1, 30); s.cfg = b.Config(strategy="ai", symbols=list(s.b.symbols))
+        class K:
+            def historical_data(k, token, a, z, i):
+                out, d = [], a.date()
+                while d <= z.date():
+                    if d.weekday() < 5:
+                        cs = b.synthetic_day(d, d.toordinal() * 50 + token, 500)
+                        for n in range(0, 375, 5):
+                            g = cs[n:n + 5]; out.append(dict(date=g[0].start.replace(tzinfo=b.IST), open=g[0].open, high=max(c.high for c in g), low=min(c.low for c in g), close=g[-1].close, volume=sum(c.volume for c in g)))
+                    d += timedelta(days=1)
+                return out
+        with mock.patch("brain.time.sleep"): s.b.load_history(K(), {x: i for i, x in enumerate(s.b.symbols)}, s.day, b.IST)
+    def run_day(s, threshold):
+        s.b.m["threshold"] = threshold; e = b.Engine(s.cfg, b.PaperBroker(s.cfg), None, "paper", True); e.brain = s.b
+        bars = {x: b.synthetic_day(s.day, 99 + i, 500) for i, x in enumerate(s.b.symbols)}; e.day = s.day
+        for m in range(350):
+            for x, cs in bars.items():
+                c = cs[m]; e.clock = c.start; e.data[x].add(c.start, c.close, c.volume)
+                if x in e.pos: e.manage(x, c.close)
+            e.step(bars[x][m].start + timedelta(minutes=1))
+        return e
+    def test_history(s): s.assertGreaterEqual(len(s.b.days), 22); s.assertLessEqual(len(s.b.days), 30)
+    def test_one_trade_fixed_size(s):
+        e = s.run_day(0.01); s.assertEqual((e.entries, e.pos), (1, {})); t = e.trades[0]
+        s.assertTrue(38000 < t["qty"] * t["entry"] <= 40100, t)
+    def test_silent_when_weak(s): e = s.run_day(1e9); s.assertEqual(e.entries, 0); s.assertEqual(len(s.b.done), 8); s.assertTrue(s.b.best[1])
+    def test_never_live(s):
+        with mock.patch.object(b, "broker_client", lambda *a, **k: None), mock.patch.object(b, "HERE", Path(tempfile.mkdtemp())), mock.patch.object(b, "STOP_FILE", Path("/nonexistent/x")):
+            with s.assertRaisesRegex(SystemExit, "paper"): b.cmd_realtime(s.cfg, None, True, True)
+
+
+class Weekly(unittest.TestCase):
+    def test_report(s):
+        d = Path(tempfile.mkdtemp()); cfg = b.Config(strategy="ai")
+        with mock.patch.object(b, "HERE", d):
+            s.assertIn("no trades", b.weekly_report(cfg, "paper", date(2026, 1, 9)))
+            rows = [("2026-01-02", 100, 50), ("2026-01-05", 300, 85), ("2026-01-09", -200, 85)]
+            with b.trades_file(d, "paper", cfg).open("w", newline="") as f:
+                f.write("date,time,symbol,side,qty,entry,exit,charges,net,reason\n"); [f.write(f"{x},15:00,X,BUY,80,500,500,{c},{n},square-off\n") for x, n, c in rows]
+            t = b.weekly_report(cfg, "paper", date(2026, 1, 9))
+        s.assertIn("This week: 2 trades, 1 won\n  Before fees +\u20b9270, fees \u20b9170\n  Result +\u20b9100", t); s.assertIn("Since the start: 3 trades, 2 won", t); s.assertIn("3 of 50", t)
+
+
 class AI(unittest.TestCase):
     def lessons(s, seed, edge, n=250):
         r = random.Random(seed); out = []

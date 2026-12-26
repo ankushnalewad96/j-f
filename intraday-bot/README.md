@@ -1,6 +1,6 @@
 # Trading bot for NSE (Upstox, also Zerodha)
 
-Python 3.10+, nothing else to install for Upstox. Keep the files in one folder.
+Python 3.10+, plus numpy and pandas for the combined AI. Keep the files in one folder.
 
 ## Optional long-term strategy: half Nifty, half gold
 
@@ -35,9 +35,22 @@ If it says an order is unclear, look up what really traded in the Upstox app and
 
 # The intraday strategy
 
-The bot has two intraday strategies, set by `"strategy"` in `config.json`. **Both lose money after charges. Use paper mode.**
+The bot has three intraday strategies, set by `"strategy"` in `config.json`. **None has been shown to make money after charges. Use paper mode.**
 
-## Default: 11:30 VWAP strategy (`"vwap"`)
+## Default: the combined AI (`"ai"`), paper only
+
+- At eight times a day, 10:00 to 13:30, it reads 61 indicators for 33 large stocks: classic ones (RSI, MACD, Bollinger, ADX, Ichimoku, VWAP) and mathematical ones (volatility, entropy, Markov probabilities, Kalman filter, wavelets, Fourier, mean reversion, principal components).
+- Three models vote: Bayesian regression, ridge regression and logistic probability. They learned from the 4 years to 19 October 2026.
+- It takes at most one trade a day, of Rs 40,000, and only when the vote is strong. A 3% stop, no target, out at 15:00.
+- It cannot trade real money. The code refuses.
+- Every Friday it sends a weekly report. Send `/week` for one at any time.
+- It needs two packages: `python -m pip install numpy pandas` (start.bat does this).
+
+How it was tested: for each year from 2021 to October 2026 it learned only from the 4 years before, chose its settings only from earlier results, and then traded the new year. COVID months are left out. Rs 40,000 a trade, 422 trades: about **+Rs 5,100 in total with zero brokerage, and -Rs 14,800 at Upstox**. The zero-brokerage profit is small enough to be luck.
+
+Ten learning methods and two ways of combining them were compared. With zero brokerage most came out slightly ahead, with Upstox charges most lost, and 2025 was a losing year for nearly all of them. 47 single methods (Supertrend, Fibonacci, chart and candle patterns, pairs trading and others) were tested too. None earned enough to cover even zero-brokerage costs.
+
+## 11:30 VWAP strategy (`"vwap"`)
 
 1. At 11:30 it compares 30 large stocks with their average traded price of the morning (VWAP).
 2. It buys those more than 0.8% above it and shorts those more than 0.8% below, strongest first, at most 3 at a time.
@@ -151,6 +164,7 @@ The bot now runs by itself and reports on Telegram.
 |---|---|
 | `/status` | Open positions and the day's P&L |
 | `/stop` | Intraday: closes everything. Nifty + gold: places no more orders, keeps the ETFs. Stays stopped until you send `/start` |
+| `/week` | This week's profit or loss and the running total |
 | `/yes` | Approves the orders it just showed you (Nifty + gold, live mode) |
 | `/start` | Allows trading again |
 | `/login` | Sends a new Upstox login link (live mode) |

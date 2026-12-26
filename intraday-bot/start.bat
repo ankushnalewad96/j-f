@@ -7,6 +7,7 @@ if not exist bot.env (
   pause
   exit /b
 )
+python -c "import numpy, pandas" 2>nul || python -m pip install numpy pandas
 python intraday_bot.py check
 python intraday_bot.py serve
 pause

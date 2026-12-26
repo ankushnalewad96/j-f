@@ -7,12 +7,12 @@ DEST=/opt/intraday-bot
 ENV=/etc/intraday-bot.env
 
 apt-get update -q
-apt-get install -y -q python3 tzdata ca-certificates
+apt-get install -y -q python3 python3-numpy python3-pandas tzdata ca-certificates
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "Python 3.10+ is needed."; exit 1; }
 
 id tradebot >/dev/null 2>&1 || useradd --system --home-dir "$DEST" --shell /usr/sbin/nologin tradebot
 mkdir -p "$DEST"
-cp "$SRC/intraday_bot.py" "$SRC/upstox_api.py" "$SRC/learner.py" "$SRC/invest.py" "$SRC/test_bot.py" "$DEST/"
+cp "$SRC/intraday_bot.py" "$SRC/upstox_api.py" "$SRC/learner.py" "$SRC/invest.py" "$SRC/brain.py" "$SRC/features5.py" "$SRC/brain_model.json" "$SRC/test_bot.py" "$DEST/"
 [ -f "$DEST/config.json" ] || cp "$SRC/config.json" "$DEST/"      # keep your settings on update
 chown -R tradebot:tradebot "$DEST"
 [ -f "$ENV" ] || install -m 600 "$SRC/server/bot.env.example" "$ENV"

@@ -18,7 +18,7 @@ The intraday strategy below LOST money on real data (see README.md):
   python intraday_bot.py live                 REAL orders, REAL money
   python intraday_bot.py check                test the broker connection, no orders
 
-Strategy : "vwap" (default) follows stocks far from their average price at 11:30,
+Strategy : "ai" is the combined AI (paper only). "vwap" follows stocks far from their average price at 11:30,
            with a stop at the exchange, until 15:00. "breakout" trades the morning
            range with targets and a trailing stop.
 Emergency: create a file called STOP next to this script, or press Ctrl+C.
@@ -76,10 +76,13 @@ class Config:
     symbols: list = field(default_factory=lambda: list(LARGE))
     # "vwap": at 11:30 follow stocks far from their average price, hold to square-off
     # "breakout": the 9:15-9:30 range breakout
+    # "ai": the combined AI in brain.py, paper only
     strategy: str = "vwap"
     vwap_time: str = "11:30"
     vwap_distance_pct: float = 0.8
     vwap_stop_pct: float = 2.0
+    ai_order_value: float = 40000     # rupees per AI trade
+    ai_stop_pct: float = 3.0
     # Nifty + gold strategy
     invest_budget: float = 100000
     invest_weights: dict = field(default_factory=lambda: {"NIFTYBEES": 0.5, "GOLDBEES": 0.5})
@@ -149,7 +152,9 @@ class Config:
                 and abs(sum(self.invest_weights.values()) - 1) < 1e-6,
             "invest_band must be between 0.01 and 0.5": 0.01 <= self.invest_band <= 0.5,
             "ai must be auto or off": self.ai in ("auto", "off"),
-            "strategy must be vwap or breakout": self.strategy in ("vwap", "breakout"),
+            "strategy must be ai, vwap or breakout": self.strategy in ("ai", "vwap", "breakout"),
+            "ai_order_value must be positive and ai_stop_pct between 0 and 5":
+                self.ai_order_value > 0 and 0 < self.ai_stop_pct <= 5,
             "vwap_time must be a candle end between 9:30 and last_entry":
                 dtime(9, 30) <= hhmm(self.vwap_time) <= hhmm(self.last_entry)
                 and (hhmm(self.vwap_time).hour * 60 + hhmm(self.vwap_time).minute - 555)
@@ -224,6 +229,7 @@ class Signal:
     stop_distance: float
     strength: float = 0.0   # the strongest signals are taken first
     hold: bool = False      # no targets: keep until the stop or square-off
+    value: float = 0.0      # fixed rupees to trade, instead of sizing by risk
 
 
 class SymbolData:
@@ -585,6 +591,10 @@ class Position:
         return 1 if self.side == "BUY" else -1
 
 
+def trades_file(folder: Path, mode: str, cfg) -> Path:
+    return folder / f"trades_{mode}{'_ai' if cfg.strategy == 'ai' else ''}.csv"
+
+
 class Engine:
     def __init__(self, cfg: Config, broker, folder: Path | None, mode: str, quiet=False):
         self.cfg, self.broker, self.mode, self.quiet = cfg, broker, mode, quiet
@@ -596,6 +606,7 @@ class Engine:
         self.trades: list[dict] = []
         self.attempted: list[str] = []
         self.entries = 0
+        self.brain = None       # the combined AI, see brain.py
         self.judge = None       # AI: (signal, candles) -> (take it?, note)
         self.halted = ""
         self.day: date | None = None
@@ -684,7 +695,7 @@ class Engine:
                  charges=round(cost, 2), net=round(net, 2), reason=reason)
         self.trades.append(t)
         if self.folder:
-            f = self.folder / f"trades_{self.mode}.csv"
+            f = trades_file(self.folder, self.mode, self.cfg)
             new = not f.exists()
             with f.open("a", newline="") as fh:
                 w = csv.DictWriter(fh, fieldnames=list(t))
@@ -933,9 +944,10 @@ class Engine:
         if abs(price - s.price) / s.price * 100 > cfg.max_chase_pct:
             return log.info("%s: price moved too far from the signal, skipped", s.symbol)
         used = sum(p.qty * p.entry for p in self.pos.values())
-        qty = int(min(cfg.capital * cfg.risk_per_trade_pct / 100 / s.stop_distance,
-                      cfg.capital * cfg.max_position_pct / 100 / price,
-                      (cfg.capital - used) / price))
+        size = s.value / price if s.value else min(
+            cfg.capital * cfg.risk_per_trade_pct / 100 / s.stop_distance,
+            cfg.capital * cfg.max_position_pct / 100 / price)
+        qty = int(min(size, (cfg.capital - used) / price))
         if qty < 1:
             return log.info("%s: too expensive for the risk limits, skipped", s.symbol)
         self.attempted.append(s.symbol)     # one try per symbol per day
@@ -988,10 +1000,19 @@ class Engine:
             if len(d.candles) > self.seen[sym]:
                 self.seen[sym] = len(d.candles)
                 age = now - d.candles[-1].start - timedelta(minutes=self.cfg.candle_minutes)
-                if age <= timedelta(seconds=30):
+                if age <= timedelta(seconds=30) and not self.brain:
                     s = find_signal(self.cfg, sym, d.candles)
                     if s and sym not in self.attempted:
                         found.append(s)
+        if self.brain and not self.entries and not self.attempted and not self.halted:
+            hit = self.brain.decide(self.data, now, self.grace)
+            if hit and (hit[0] > 0 or self.cfg.allow_short):
+                score, sym, px = hit
+                notify(f"[{self.mode}] AI: {'BUY' if score > 0 else 'SELL'} {sym}, strength "
+                       f"{abs(score):.1f} (needs {self.brain.m['threshold']:.1f})", quiet=self.quiet)
+                found.append(Signal(sym, "BUY" if score > 0 else "SELL", px,
+                                    px * self.cfg.ai_stop_pct / 100, abs(score), True,
+                                    self.cfg.ai_order_value))
         for s in sorted(found, key=lambda s: -s.strength):
             if self.judge:
                 take, note = self.judge(s, self.data[s.symbol].candles)
@@ -1436,8 +1457,17 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     now = now_ist()
     if now.time() >= hhmm(cfg.square_off):
         raise SystemExit("Too late: past today's square-off time.")
+    brain = None
+    if cfg.strategy == "ai":
+        if live:
+            raise SystemExit("The combined AI is for paper trading only. It has not proved itself "
+                             "on enough new trades. Set BOT_MODE=paper.")
+        from brain import Brain
+        brain = Brain(HERE / "brain_model.json")
+        found = {i["tradingsymbol"] for i in k.instruments("NSE")}
+        cfg = replace(cfg, symbols=[s for s in brain.symbols if s in found])
     ins = instruments(k, cfg.symbols)
-    model, passed, about = load_ai(cfg)
+    model, passed, about = load_ai(cfg) if not brain else (None, False, "Combined AI, paper only")
     if live and cfg.ai == "auto" and not passed and not has_open_state():
         raise SystemExit(f"{about}. Live trading waits until the AI passes. "
                          'To trade the plain rules anyway, set "ai": "off" in config.json.')
@@ -1455,6 +1485,14 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     eng.clock, eng.grace = now, 2
     if model:
         eng.judge = ai_judge(model, passed)
+    if brain:
+        brain.load_history(k, {s: i["instrument_token"] for s, i in ins.items()}, now.date(), IST)
+        if len(brain.days) < 22:
+            raise RuntimeError(f"only {len(brain.days)} past days of prices could be loaded")
+        if brain.age_days(now.date()) > 365:
+            notify("The AI learned more than a year ago. It should be trained again.", logging.WARNING)
+        eng.brain = brain
+        now = eng.clock = now_ist()     # loading takes about half a minute
     eng.restore(now.date())
     if live and cfg.ai == "auto" and not passed:    # still look after open positions
         eng.halt(about)
@@ -1537,12 +1575,44 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     except Exception:
         pass
     CURRENT.pop("engine", None)
+    if brain and not eng.entries and brain.best[1]:
+        notify(f"[{eng.mode}] No AI trade today. Strongest was {brain.best[1]} at "
+               f"{abs(brain.best[0]):.1f}, and it needs {brain.m['threshold']:.1f}.")
     left = f" STILL OPEN, CHECK YOUR BROKER APP: {', '.join(eng.pos)}" if eng.pos else ""
     notify(f"[{eng.mode}] Finished ({eng.halted}). Day net ₹{eng.realised:+.0f} "
            f"in {eng.entries} trades.{left}", logging.CRITICAL if left else logging.INFO)
 
 
 # ───────────────────────────── server mode ─────────────────────────────
+def weekly_report(cfg, mode: str, today: date) -> str:
+    """This week's and the running result, in plain rupees."""
+    f = trades_file(HERE, mode, cfg)
+    rows = []
+    if f.exists():
+        with f.open() as fh:
+            rows = list(csv.DictReader(fh))
+    free = replace(cfg, brokerage_pct=0.0)
+    monday = today - timedelta(days=today.weekday())
+
+    def total(rs, name):
+        if not rs:
+            return f"{name}: no trades"
+        net, fees = sum(float(r["net"]) for r in rs), sum(float(r["charges"]) for r in rs)
+        zero = sum(charges(free, r["side"], int(r["qty"]), float(r["entry"]))
+                   + charges(free, opposite(r["side"]), int(r["qty"]), float(r["exit"])) for r in rs)
+        rupees = lambda v: f"{'+' if v >= 0 else '-'}\u20b9{abs(v):,.0f}"
+        won = sum(float(r["net"]) > 0 for r in rs)
+        return (f"{name}: {len(rs)} trades, {won} won\n  Before fees {rupees(net + fees)}, "
+                f"fees \u20b9{fees:,.0f}\n  Result {rupees(net)}  (with zero brokerage "
+                f"{rupees(net + fees - zero)})")
+    week = [r for r in rows if monday <= date.fromisoformat(r["date"]) <= today]
+    return (f"[{mode}] Weekly report, {today:%d %b %Y}\n{total(week, 'This week')}\n"
+            f"{total(rows, 'Since the start')}\n"
+            + ("Pretend money. " if mode == "paper" else "")
+            + (f"{len(rows)} of 50 trades needed for a fair verdict." if len(rows) < 50
+               else "50 trades reached: time to judge it."))
+
+
 class Phone:
     """Telegram control. Listens only to your own chat; needs no open ports."""
 
@@ -1586,6 +1656,8 @@ class Phone:
         if cmd == "/yes":
             CURRENT["yes"] = time.time()
             return "Approved. Placing the orders." if CURRENT.get("plan") else "Nothing is waiting for approval."
+        if cmd == "/week":
+            return weekly_report(self.cfg, self.mode, now_ist().date())
         if cmd == "/login":
             return self.ask_login()
         if text.strip().startswith("http") and ("code=" in text or "request_token=" in text):
@@ -1594,7 +1666,7 @@ class Phone:
                 return "Logged in for today."
             except (Exception, SystemExit) as e:
                 return f"Login failed: {e}\nSend /login for a new link."
-        return "Commands: /status /yes /stop /start /login"
+        return "Commands: /status /week /yes /stop /start /login"
 
     def ask_login(self) -> str:
         return ("Open this, log in, then copy the full address of the page you land on "
@@ -1773,11 +1845,17 @@ def cmd_serve(cfg, args):
     needs_login = mode == "live" or cfg.broker != "upstox" \
         or not os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip()
     needs_token = not os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip()
-    done = asked = studied = None
+    done = asked = studied = reported = None
     while True:
         now = now_ist()
         today = now.date()
-        if cfg.ai == "auto" and studied != today and (now.weekday() > 4 or now.time() >= dtime(16, 0)) \
+        if now.weekday() == 4 and now.time() >= dtime(15, 20) and reported != today:
+            reported = today
+            try:
+                notify(weekly_report(cfg, mode, today))
+            except Exception as e:
+                log.warning("weekly report failed: %s", e)
+        if cfg.strategy != "ai" and cfg.ai == "auto" and studied != today and (now.weekday() > 4 or now.time() >= dtime(16, 0)) \
                 and (logged_in(cfg) or cfg.broker == "upstox" and not needs_token) and model_age(cfg) >= 7:
             studied = today
             try:
@@ -1832,6 +1910,9 @@ def main():
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logging.getLogger().addHandler(fh)
     cfg = Config.load(HERE / "config.json")
+    if cfg.strategy == "ai" and args.command in ("demo", "backtest", "learn"):
+        print("This command shows the simpler VWAP strategy, not the combined AI.")
+        cfg = replace(cfg, strategy="vwap")
     if args.command in ("paper", "live"):
         cmd_realtime(cfg, args, args.command == "live")
     else:
