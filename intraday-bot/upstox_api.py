@@ -114,6 +114,28 @@ class Upstox:
                 exchange_timestamp=datetime.fromtimestamp(int(v["last_trade_time"]) / 1000, IST)))
         return out
 
+    def raw_quotes(self, keys) -> dict:
+        q = urllib.parse.urlencode({"instrument_key": ",".join(keys)})
+        return self._call("GET", f"{API}/v3/market-quote/quotes?{q}") or {}
+
+    def news(self, keys, page=1) -> dict:
+        """instrument key -> articles of the last 7 days. At most 30 keys."""
+        q = urllib.parse.urlencode(dict(category="instrument_keys", instrument_keys=",".join(keys),
+                                        page_number=page, page_size=100))
+        data = self._call("GET", f"{API}/v2/news?{q}") or {}
+        if isinstance(data, list):      # the docs describe both shapes
+            merged: dict = {}
+            for part in data:
+                for k, rows in (part or {}).items():
+                    if isinstance(rows, list):
+                        merged.setdefault(k, []).extend(rows)
+            data = merged
+        return data
+
+    def option_chain(self, key, expiry) -> list:
+        q = urllib.parse.urlencode({"instrument_key": key, "expiry_date": expiry})
+        return self._call("GET", f"{API}/v2/option/chain?{q}") or []
+
     def ltp(self, names):
         got = self.quotes([self.keys[n.split(":", 1)[1]] for n in names])
         return {f"NSE:{self.names[q['instrument_token']]}": q for q in got}

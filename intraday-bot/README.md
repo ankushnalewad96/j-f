@@ -200,7 +200,7 @@ Upstox takes 0.1% or Rs 20 per order, whichever is lower. On small orders this i
 
 ## The recorder
 
-While the bot runs it saves the live buy and sell queues of its stocks (5 levels each side, once a second) in `recordings`, one file a day. This cannot be downloaded later, so it is the raw material for testing new ideas. Every afternoon Telegram shows how much was saved, and the real gap between buyers and sellers. It stops by itself if less than 2 GB of disk is free, and it never affects trading. Turn it off with `"record": false`. Keep the files for your own use; do not publish them.
+While the bot runs it saves the live buy and sell queues of its stocks (5 levels each side, once a second) in `recordings`, one file a day. This cannot be downloaded later, so it is the raw material for testing new ideas. It also saves company news, the Nifty options table every 5 minutes, and Nifty, Bank Nifty and India VIX every minute. Each article is stored with the time the bot first saw it, because any fair test must use that time, not the time it was published. Every afternoon Telegram shows how much was saved, and the real gap between buyers and sellers. It stops by itself if less than 2 GB of disk is free, and it never affects trading. Turn it off with `"record": false`. Keep the files for your own use; do not publish them.
 
 ## Files it writes
 

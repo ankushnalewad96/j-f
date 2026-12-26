@@ -363,6 +363,34 @@ class Recording(unittest.TestCase):
     def test_full_disk(s): r = s.rec(); r.min_free = 1e12; r.add("X", s.q()); r.flush(); s.assertIn("free", r.off); s.assertFalse(list(r.folder.glob("*")))
 
 
+class Collecting(unittest.TestCase):
+    def setUp(s):
+        import collector; s.C = collector; s.dir = Path(tempfile.mkdtemp()); s.urls = []; s.arts = [dict(heading="Big order, \u20b9500 cr", summary="a\nb", article_link="L1", published_time=1757000551130)]
+        s.c = u.Upstox("t"); s.down = set(); p = mock.patch.object(u, "_http", s.http); p.start(); s.addCleanup(p.stop)
+    def http(s, req):
+        x = urllib.parse.urlparse(req.full_url); q = dict(urllib.parse.parse_qsl(x.query)); s.urls.append((x.path, q)); s.assertEqual(req.get_method(), "GET")
+        if x.path in s.down: raise TimeoutError("down")
+        if x.path == "/v2/news": s.assertLessEqual(len(q["instrument_keys"].split(",")), 30); d = {KEY: s.arts} if KEY in q["instrument_keys"].split(",") else {}
+        elif x.path == "/v2/option/chain": d = [dict(strike_price=26000, pcr=1.1)]
+        else: d = {"NSE_INDEX:Nifty 50": dict(last_price=26000.5, ohlc={}, depth="big")}
+        return json.dumps(dict(status="success", data=d)).encode()
+    def col(s): c = s.C.Collector(s.c, {KEY: "X", **{f"K{i}": f"S{i}" for i in range(32)}}, s.dir, b.IST); c.load_seen(); return c
+    def news(s):
+        import csv
+        with next(s.dir.glob("news-*.csv")).open(newline="", encoding="utf-8") as f: return list(csv.DictReader(f))
+    def test_everything_saved_once(s):
+        c = s.col(); c.step(0); c.step(10); s.assertEqual(c.saved, dict(news=1, options=1, indices=1)); s.assertEqual(sum(p == "/v2/news" for p, _ in s.urls), 2)
+        c.step(61); s.assertEqual(c.saved["indices"], 2); r = s.news()[0]; s.assertEqual((r["symbol"], r["heading"], r["summary"], r["published"]), ("X", "Big order, \u20b9500 cr", "a\nb", "2025-09-04 21:12:31"))
+        s.arts.append(dict(heading="Two", article_link="L2")); d = s.col(); d.step(0); s.assertEqual(d.saved["news"], 1); s.assertEqual([x["link"] for x in s.news()], ["L1", "L2"])
+        with gzip.open(next(s.dir.glob("market-*")), "rt") as f: x = [json.loads(q) for q in f]
+        s.assertEqual([q["kind"] for q in x], ["options", "indices", "indices", "options", "indices"]); s.assertEqual(x[0]["data"][0]["pcr"], 1.1)
+    def test_one_source_down(s):
+        s.down = {"/v2/news"}; c = s.col(); c.step(0); s.assertEqual(c.saved, dict(news=0, options=1, indices=1)); s.assertIn("news 1", c.summary()); s.down = set(); c.step(301); s.assertEqual(c.saved["news"], 1)
+    def test_list_shape(s):
+        with mock.patch.object(s.c, "_call", lambda *a: [{KEY: s.arts}]): s.assertEqual(s.c.news([KEY]), {KEY: s.arts})
+    def test_thread_stops(s): c = s.col(); c.start(); time.sleep(.3); c.close(); s.assertFalse(c.thread.is_alive())
+
+
 class Weekly(unittest.TestCase):
     def test_report(s):
         d = Path(tempfile.mkdtemp()); cfg = b.Config(strategy="ai")

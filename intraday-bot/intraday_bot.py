@@ -83,7 +83,7 @@ class Config:
     vwap_stop_pct: float = 2.0
     ai_order_value: float = 40000     # rupees per AI trade
     ai_stop_pct: float = 3.0
-    record: bool = True           # save live buy and sell queues in ./recordings
+    record: bool = True           # save live queues, news and options data in ./recordings
     # Nifty + gold strategy
     invest_budget: float = 100000
     invest_weights: dict = field(default_factory=lambda: {"NIFTYBEES": 0.5, "GOLDBEES": 0.5})
@@ -1507,6 +1507,9 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     if cfg.record and cfg.broker == "upstox":
         from recorder import Recorder
         rec = k.recorder = Recorder(HERE / "recordings", IST)
+        from collector import Collector
+        extra = Collector(k, tokens, HERE / "recordings", IST)
+        extra.start()
     ws = start_feed(cfg, k, tokens, q.put)
     CURRENT["engine"] = eng
     began = time.monotonic()
@@ -1584,7 +1587,8 @@ def cmd_realtime(cfg, args, live: bool, confirmed=False):
     CURRENT.pop("engine", None)
     if rec:
         k.recorder = None       # nothing more is added while the last block is written
-        notify(f"[{eng.mode}] {rec.summary()}")
+        extra.close()
+        notify(f"[{eng.mode}] {rec.summary()}\n{extra.summary()}")
     if brain and not eng.entries and brain.best[1]:
         notify(f"[{eng.mode}] No AI trade today. Strongest was {brain.best[1]} at "
                f"{abs(brain.best[0]):.1f}, and it needs {brain.m['threshold']:.1f}.")
