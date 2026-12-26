@@ -198,6 +198,10 @@ Upstox takes 0.1% or Rs 20 per order, whichever is lower. On small orders this i
 - Do not trade the same stocks intraday by hand while it runs.
 - Run one copy only.
 
+## The recorder
+
+While the bot runs it saves the live buy and sell queues of its stocks (5 levels each side, once a second) in `recordings`, one file a day. This cannot be downloaded later, so it is the raw material for testing new ideas. Every afternoon Telegram shows how much was saved, and the real gap between buyers and sellers. It stops by itself if less than 2 GB of disk is free, and it never affects trading. Turn it off with `"record": false`. Keep the files for your own use; do not publish them.
+
 ## Files it writes
 
 `trades_paper.csv`, `trades_live.csv`, `bot.log`, `state_*.json` (lets it resume after a restart) and `.broker_token.json` (today's login; keep it private).

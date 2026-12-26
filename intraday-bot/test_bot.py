@@ -339,6 +339,30 @@ class CombinedAI(unittest.TestCase):
             with s.assertRaisesRegex(SystemExit, "paper"): b.cmd_realtime(s.cfg, None, True, True)
 
 
+class Recording(unittest.TestCase):
+    def q(s, last=100.0, bid=99.95, ask=100.05):
+        return dict(instrument_token=KEY, last_price=last, volume=5, last_trade_time="1757000551130", total_buy_quantity=10, total_sell_quantity=20,
+                    depth=dict(buy=[dict(price=bid, quantity=7, orders=2)], sell=[dict(price=ask, quantity=9, orders=3), dict(price=0, quantity=0, orders=0)]))
+    def read(s, r):
+        import csv
+        with gzip.open(r.path, "rt") as f: return list(csv.DictReader(f))
+    def rec(s, **k):
+        import recorder
+        return recorder.Recorder(Path(tempfile.mkdtemp()) / "recordings", b.IST, min_free_gb=0, **k)
+    def test_saves_queues_and_survives_restart(s):
+        r = s.rec(); r.add("X", s.q()); r.add("X", s.q()); r.flush(); r.add("X", s.q(101)); r.flush(); x = s.read(r)
+        s.assertEqual([(y["last"], y["buy1_qty"], y["sell1_price"], y["sell5_qty"]) for y in x], [("100.0", "7", "100.05", "0"), ("101", "7", "100.05", "0")])
+        import recorder
+        r2 = recorder.Recorder(r.folder, b.IST, min_free_gb=0); r2.add("Y", s.q()); r2.flush(); s.assertEqual([y["symbol"] for y in s.read(r2)], ["X", "X", "Y"])
+        s.assertIn("about \u20b940 on", r.summary())
+    def test_missing_depth(s): r = s.rec(); r.add("X", dict(last_price=5)); r.flush(); s.assertEqual(s.read(r)[0]["buy1_price"], "0")
+    def test_failure_never_stops_prices(s):
+        c = u.Upstox("t"); r = c.recorder = s.rec(); r._levels = lambda *_: 1 / 0
+        with mock.patch.object(c, "_call", lambda *a: {"a": s.q()}): s.assertEqual(len(c.quotes([KEY])), 1); s.assertEqual(len(c.quotes([KEY])), 1)
+        s.assertTrue(r.off); s.assertIn("stopped early", r.summary())
+    def test_full_disk(s): r = s.rec(); r.min_free = 1e12; r.add("X", s.q()); r.flush(); s.assertIn("free", r.off); s.assertFalse(list(r.folder.glob("*")))
+
+
 class Weekly(unittest.TestCase):
     def test_report(s):
         d = Path(tempfile.mkdtemp()); cfg = b.Config(strategy="ai")

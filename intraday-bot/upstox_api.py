@@ -69,6 +69,7 @@ class Upstox:
         self.token, self.algo = token, algo_name
         self.names: dict = {}       # instrument key -> symbol
         self.keys: dict = {}        # symbol -> instrument key
+        self.recorder = None        # see recorder.py
 
     def _call(self, method, url, body=None):
         head = {**UA, "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
@@ -105,6 +106,8 @@ class Upstox:
         for v in (self._call("GET", f"{API}/v3/market-quote/quotes?{q}") or {}).values():
             if not v.get("last_price") or not int(v.get("last_trade_time") or 0):
                 continue
+            if self.recorder:
+                self.recorder.add(self.names.get(v["instrument_token"], v["instrument_token"]), v)
             out.append(dict(
                 instrument_token=v["instrument_token"], last_price=round(float(v["last_price"]), 2),
                 volume_traded=int(v.get("volume") or 0),

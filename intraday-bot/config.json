@@ -110,5 +110,6 @@
   "exchange_pct": 0.00307,
   "sebi_pct": 0.0001,
   "stamp_buy_pct": 0.003,
-  "gst_pct": 18
+  "gst_pct": 18,
+  "record": true
 }

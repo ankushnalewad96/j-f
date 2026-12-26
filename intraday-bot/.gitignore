@@ -12,3 +12,4 @@ bot.env
 ai_model.json
 *.tmp
 invest_*.json
+recordings/
