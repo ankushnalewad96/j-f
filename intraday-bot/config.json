@@ -113,5 +113,6 @@
   "gst_pct": 18,
   "record": true,
   "momentum": true,
-  "momentum_budget": 100000
+  "momentum_budget": 100000,
+  "momentum_small": true
 }

@@ -1,8 +1,9 @@
-"""Monthly strong-stocks strategy. PAPER ONLY.
+"""Monthly strong-stocks strategies. PAPER ONLY.
 
-Once a month it looks at the 200 most traded NSE stocks and holds the 10 that have
+Once a month each one looks at a group of NSE stocks and holds the 10 that have
 risen most steadily over the last 6 and 12 months. A holding is sold only when it
-drops out of the top 30. Same rules as the historical test described in README.md."""
+drops out of the top 30. "big" uses the 200 most traded stocks; "small" uses places
+251 to 500, where large funds have trouble fitting. Rules and tests: README.md."""
 from __future__ import annotations
 
 import json
@@ -13,8 +14,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 log = logging.getLogger("bot")
-HOLD, KEEP, UNIVERSE, PREFILTER = 10, 30, 200, 600
-SLIP = 0.0015
+HOLD, KEEP, PREFILTER = 10, 30, 1000
+# name in messages, file, size places from-to, price lost on every order
+KINDS = {"big": ("Strong stocks", "momentum_paper.json", 0, 200, 0.0015),
+         "small": ("Small strong stocks", "momentum_small_paper.json", 250, 500, 0.004)}
 NIFTY = "NSE_INDEX|Nifty 50"
 
 
@@ -23,7 +26,7 @@ def fees(side: str, value: float) -> float:
     return 23.6 + value * (0.00118 if side == "BUY" else 0.00103) + (0 if side == "BUY" else 20)
 
 
-def rank(close, turnover):
+def rank(close, turnover, low=0, high=200):
     """close, turnover: tables of days x stocks up to yesterday. Returns stock -> place, 1 is best."""
     import numpy as np
     raw = close.ffill(limit=5)
@@ -33,7 +36,8 @@ def rank(close, turnover):
     c = (1 + ret).cumprod().where(raw.notna())
     fine = (close.notna().iloc[-300:].sum() >= 250) & ~odd.iloc[-260:].any()
     size = turnover.iloc[-126:].median().where(turnover.iloc[-126:].notna().sum() >= 100)
-    top = size.where(fine).rank(ascending=False) <= UNIVERSE
+    place = size.where(fine).rank(ascending=False)
+    top = (place > low) & (place <= high)
     logs = np.log1p(ret).iloc[-252:]
     vol = logs.std() * 252 ** .5
     past = lambda n: c.iloc[-22] / c.iloc[-1 - n] - 1
@@ -43,8 +47,9 @@ def rank(close, turnover):
 
 
 class Momentum:
-    def __init__(self, folder: Path, budget: float, say, ist):
-        self.file, self.say, self.ist = Path(folder) / "momentum_paper.json", say, ist
+    def __init__(self, folder: Path, budget: float, say, ist, kind="big"):
+        self.name, file, self.low, self.high, self.slip = KINDS[kind]
+        self.file, self.say, self.ist = Path(folder) / file, say, ist
         self.s = dict(budget=budget, cash=budget, held={}, month="", started="", nifty=0.0, trades=[])
         if self.file.exists():
             self.s = json.loads(self.file.read_text(encoding="utf-8"))
@@ -58,7 +63,7 @@ class Momentum:
         return self.s["month"] != f"{today:%Y-%m}"
 
     # data ----------------------------------------------------------------
-    def download(self, api, today: date, pause=0.25):
+    def download(self, api, today: date, pause=0.25, also=()):
         """Daily prices of the most traded shares, up to yesterday."""
         import pandas as pd
         keys = {i["instrument_token"]: i["tradingsymbol"] for i in api.instruments("NSE")
@@ -68,14 +73,14 @@ class Momentum:
             for v in api.raw_quotes(all_keys[i:i + 500]).values():
                 size[v.get("instrument_token")] = (v.get("volume") or 0) * (v.get("last_price") or 0)
         pick = sorted((k for k in size if k in keys and size[k] > 0), key=lambda k: -size[k])[:PREFILTER]
-        pick += [api.keys[s] for s in self.s["held"] if api.keys.get(s) and api.keys[s] not in pick]
+        pick += [api.keys[s] for s in {*self.s["held"], *also} if api.keys.get(s) and api.keys[s] not in pick]
         close, turnover, failed = {}, {}, 0
         for k in pick:
             try:
                 rows = api.daily(k, today - timedelta(days=460), today - timedelta(days=1))
             except Exception as e:
                 failed += 1
-                if failed > 60:
+                if failed > PREFILTER // 10:
                     raise RuntimeError(f"too many price downloads failed ({e})")
                 time.sleep(pause * 8)
                 continue
@@ -121,7 +126,7 @@ class Momentum:
                 since = [p for d, p in old.items() if d >= h["ref_day"]]
                 if any(b / a < .6 for a, b in zip(since, since[1:])):
                     self.say(f"[paper] {sym} fell over 40% in one day. If that was a split or bonus, "
-                             "the shares in momentum_paper.json need correcting.")
+                             f"the shares in {self.file.name} need correcting.")
 
     def trade(self, places, live: dict, close, today: date):
         held, s = self.s["held"], self.s
@@ -135,7 +140,7 @@ class Momentum:
                 stuck.append(sym)               # not trading, or locked at the lower limit
                 continue
             h = held.pop(sym)
-            px = live[sym][0] * (1 - SLIP)
+            px = live[sym][0] * (1 - self.slip)
             v = px * h["qty"]
             f = fees("SELL", v)
             s["cash"] += v - f
@@ -149,7 +154,7 @@ class Momentum:
                 break
             if sym in held or sym not in live or not live[sym][1]:
                 continue
-            px = live[sym][0] * (1 + SLIP)
+            px = live[sym][0] * (1 + self.slip)
             slot = min(total / HOLD, s["cash"] * .995)
             qty = int((slot - 24) / (px * 1.0012))
             if qty < 1 or qty * px < total / HOLD * .5:
@@ -165,16 +170,20 @@ class Momentum:
         self.save()
         return lines, stuck
 
-    def run(self, api, today: date) -> bool:
-        """True when this month's check is finished."""
+    def run(self, api, today: date, prices=None, also=()) -> bool:
+        """True when this month's check is finished. `prices` lets both kinds share one download."""
         if not self.due(today):
             return True
         api.instruments("NSE")
         if not self.live(api, ["RELIANCE", "HDFCBANK", "ICICIBANK"]):
             return False                        # holiday
-        close, turnover = self.download(api, today)
+        prices = {} if prices is None else prices
+        if today not in prices:
+            prices.clear()
+            prices[today] = self.download(api, today, also=also)
+        close, turnover = prices[today]
         self._splits(close)
-        places = rank(close, turnover)
+        places = rank(close, turnover, self.low, self.high)
         want = list(places.index[:HOLD * 2]) + list(self.s["held"])
         live = self.live(api, want)
         if len(live) < HOLD:
@@ -182,14 +191,14 @@ class Momentum:
         if not self.s["started"]:
             self.s["started"], self.s["nifty"] = str(today), self.nifty(api)
         lines, stuck = self.trade(places, live, close, today)
-        self.say("[paper] Strong stocks, monthly check:\n" + ("\n".join(lines) or "No changes.")
+        self.say(f"[paper] {self.name}, monthly check:\n" + ("\n".join(lines) or "No changes.")
                  + (f"\nCould not sell today: {', '.join(stuck)}" if stuck else ""))
         return True
 
     def status(self, api) -> str:
         s = self.s
         if not s["started"]:
-            return "[paper] Strong stocks: not started yet. The first check is on the next trading day after 10:05."
+            return f"[paper] {self.name}: not started yet. The first check is on the next trading day after 10:05."
         if not api.keys:
             api.instruments("NSE")
         px = {}
@@ -198,7 +207,7 @@ class Momentum:
         value = s["cash"] + sum(h["qty"] * (px.get(x) or h["entry"]) for x, h in s["held"].items())
         n = self.nifty(api)
         sign = lambda v: f"{'+' if v >= 0 else '-'}\u20b9{abs(v):,.0f}"
-        text = (f"[paper] Strong stocks since {s['started']}\n  \u20b9{s['budget']:,.0f} is now "
+        text = (f"[paper] {self.name} since {s['started']}\n  \u20b9{s['budget']:,.0f} is now "
                 f"\u20b9{value:,.0f} ({sign(value - s['budget'])})")
         if n and s["nifty"]:
             m = s["budget"] * n / s["nifty"]

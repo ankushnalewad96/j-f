@@ -87,6 +87,7 @@ class Config:
     # monthly strong-stocks strategy, paper only, runs beside the intraday one
     momentum: bool = True
     momentum_budget: float = 100000
+    momentum_small: bool = True
     # Nifty + gold strategy
     invest_budget: float = 100000
     invest_weights: dict = field(default_factory=lambda: {"NIFTYBEES": 0.5, "GOLDBEES": 0.5})
@@ -1351,7 +1352,7 @@ def rules_id(cfg) -> str:
     """The model only fits the trading rules it was trained with."""
     skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
             "max_trades_per_day", "max_daily_loss_pct", "invest_budget", "invest_weights",
-            "momentum", "momentum_budget", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
+            "momentum", "momentum_budget", "momentum_small", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
     return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
 
 
@@ -1634,36 +1635,47 @@ def weekly_report(cfg, mode: str, today: date) -> str:
                else "50 trades reached: time to judge it."))
 
 
-def strong_stocks(cfg):
+def strong_stocks(cfg) -> list:
+    if cfg.broker != "upstox" or not (cfg.momentum or cfg.momentum_small):
+        return []
     from momentum import Momentum
-    return Momentum(HERE, cfg.momentum_budget, notify, IST)
+    return [Momentum(HERE, cfg.momentum_budget, notify, IST, kind)
+            for kind, on in (("big", cfg.momentum), ("small", cfg.momentum_small)) if on]
 
 
 def full_report(cfg, mode: str, today: date) -> str:
     text = weekly_report(cfg, mode, today)
-    if cfg.momentum and cfg.broker == "upstox":
-        try:
-            text += "\n\n" + strong_stocks(cfg).status(broker_client(cfg, trading=False))
-        except (Exception, SystemExit) as e:
-            text += f"\n\nStrong stocks: prices are not available right now ({e})."
+    try:
+        plans = strong_stocks(cfg)
+        api = broker_client(cfg, trading=False) if plans else None
+        for m in plans:
+            text += "\n\n" + m.status(api)
+    except (Exception, SystemExit) as e:
+        text += f"\n\nStrong stocks: prices are not available right now ({e})."
     return text
 
 
 def momentum_loop(cfg):
     """Runs beside the intraday strategy. Checks once a month, on paper only."""
-    tries, day = 0, None
+    tries, day, prices = 0, None, {}
     while True:
         now = now_ist()
         if day != now.date():
             tries, day = 0, now.date()
+            prices.clear()
         if (tries < 3 and now.weekday() < 5 and dtime(10, 5) <= now.time() < dtime(14, 30)
                 and not STOP_FILE.exists()):
             tries += 1
             try:
-                m = strong_stocks(cfg)
-                if m.due(day):
+                plans = strong_stocks(cfg)
+                due = [m for m in plans if m.due(day)]
+                if due:
                     log.info("Strong stocks: monthly check started")
-                    m.run(broker_client(cfg, trading=False), day)
+                    api = broker_client(cfg, trading=False)
+                    held = {s for m in plans for s in m.s["held"]}
+                    for m in due:
+                        m.run(api, day, prices, held)
+                    prices.clear()
                 tries = 3
             except (Exception, SystemExit) as e:
                 log.warning("strong stocks: %s", e)
@@ -1901,7 +1913,7 @@ def cmd_serve(cfg, args):
     if strategy not in ("invest", "intraday"):
         raise SystemExit("BOT_STRATEGY must be invest or intraday.")
     notify(f"Server started: {strategy} strategy, {mode} mode.")
-    if cfg.momentum and cfg.broker == "upstox":
+    if strong_stocks(cfg):
         threading.Thread(target=momentum_loop, args=(cfg,), daemon=True).start()
     if strategy == "invest":
         return serve_invest(cfg, mode, phone)

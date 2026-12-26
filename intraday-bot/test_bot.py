@@ -423,6 +423,25 @@ class StrongStocks(unittest.TestCase):
         s.assertNotIn("S179", m.s["held"]); s.assertNotIn("LIQUIDBEES", m.s["held"]); s.assertTrue(all(int(x[1:]) > 160 for x in m.s["held"]), m.s["held"])
         s.assertGreaterEqual(m.s["cash"], 0); s.assertLess(m.s["cash"], 6000); n = s.a.calls; s.go(m, s.a, date(2026, 1, 6)); s.assertEqual(s.a.calls, n)
         t = m.status(s.a); s.assertIn("The same money in Nifty: \u20b9100,000", t)
+    def test_small_group(s):
+        import momentum, numpy as np, pandas as pd
+        ds = pd.bdate_range("2024-10-01", periods=330); g = np.random.default_rng(3)
+        c = pd.DataFrame(100 * np.cumprod(1 + g.normal(0, .01, (330, 600)), 0), ds, [f"N{i:03}" for i in range(600)])
+        t = pd.DataFrame(np.tile(np.arange(600, 0, -1) * 1e6, (330, 1)), ds, c.columns)
+        big, small = momentum.rank(c, t), momentum.rank(c, t, 250, 500)
+        s.assertEqual((set(big.index), set(small.index)), (set(c.columns[:200]), set(c.columns[250:500])))
+    def test_both_kinds_share_one_download(s):
+        import momentum
+        with mock.patch.dict(momentum.KINDS, small=("Small strong stocks", "momentum_small_paper.json", 50, 150, .004)):
+            m, n, prices = s.new(s.dir), momentum.Momentum(s.dir, 100000, s.said.append, b.IST, "small"), {}
+            run, s.a.today = momentum.Momentum.run, s.TODAY
+            with mock.patch.object(momentum.Momentum, "run", lambda x, a, d: run(x, a, d, prices)):
+                s.go(m, s.a, s.TODAY); k = s.a.calls; s.go(n, s.a, s.TODAY); s.assertEqual(s.a.calls, k)
+        s.assertNotEqual(m.file, n.file); s.assertEqual(len(n.s["held"]), 10); s.assertFalse(set(m.s["held"]) & set(n.s["held"]))
+        s.assertGreaterEqual(n.s["cash"], 0); s.assertIn("Small strong stocks, monthly", s.said[-1]); s.assertIn("Small strong stocks since", n.status(s.a))
+    def test_switches(s):
+        k = lambda **q: [x.name for x in b.strong_stocks(b.Config(**q))]
+        s.assertEqual(k(), ["Strong stocks", "Small strong stocks"]); s.assertEqual(k(momentum=False), ["Small strong stocks"]); s.assertEqual(k(momentum=False, momentum_small=False), [])
     def test_next_month_keeps_winners(s): m = s.new(s.dir); s.go(m, s.a, s.TODAY); h = set(m.s["held"]); s.go(m, s.a, date(2026, 2, 2)); s.assertEqual(set(m.s["held"]), h); s.assertIn("No changes", s.said[-1])
     def test_sells_dropout(s):
         m = s.new(s.dir); s.go(m, s.a, s.TODAY); h = m.s["held"]; x = next(iter(h)); h["S005"] = h.pop(x); h["S005"].update(ref_close=s.a.price("S005", date(2026, 1, 2)), ref_day="2026-01-02"); s.go(m, s.a, date(2026, 2, 2)); s.assertNotIn("S005", m.s["held"]); s.assertEqual(len(m.s["held"]), 10)

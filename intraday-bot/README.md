@@ -44,6 +44,22 @@ Runs beside the intraday bot, on paper only, with a pretend Rs 1,00,000. On the 
 
 Do not expect these returns. The price history leaves out companies that were delisted, this rule was picked after seeing how several did in both periods, and 2019-26 was an unusually good time for it. Published momentum index funds, which follow a similar idea, did far worse than this in the last few years. It can halve your money.
 
+## Small strong stocks
+
+The same rule with a second pretend Rs 1,00,000, on the shares ranked 251 to 500 by trading value, where a large fund has trouble buying and selling. Costs assume 0.4% lost on every order instead of 0.15%.
+
+| After costs, a year | 2010-18 | Jan 2019-Feb 2020 | Jul 2021-Oct 2026 |
+|---|---|---|---|
+| Small strong stocks | 29% | -5% | 21% |
+| Strong stocks | 18% | 2% | 28% |
+| Half the money in each | 24% | -2% | 25% |
+| Ten random shares from the small group (middle of 25 tries) | 11% | -16% | 15% |
+| Nifty 500, without dividends | 9% | 0% | 10% |
+
+March 2020 to June 2021 is left out. The small group is not clearly better than the big one; it is a second, partly different source of return. Nearby size groups gave 9% to 22% in the last column, and missing delisted companies flatter smaller shares even more. Worst fall about -36%. Turn it off with `"momentum_small": false`.
+
+**The rule for judging both:** no changes for 12 months, then keep only what beat the Nifty after costs.
+
 Progress is in the Friday report and `/week`, next to what the same money in the Nifty would have made. Turn it off with `"momentum": false`.
 
 # The intraday strategy
