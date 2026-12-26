@@ -104,7 +104,7 @@
   "entry_timeout_s": 8,
   "stale_data_s": 15,
   "slippage_pct": 0.03,
-  "brokerage_pct": 0.1,
+  "brokerage_pct": 0.0,
   "brokerage_cap": 20,
   "stt_sell_pct": 0.025,
   "exchange_pct": 0.00307,

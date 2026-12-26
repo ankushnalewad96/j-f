@@ -124,7 +124,7 @@ class Config:
     entry_timeout_s: float = 8
     stale_data_s: float = 15
     slippage_pct: float = 0.03        # simulated modes only
-    # Upstox basic plan, NSE intraday. For Zerodha set brokerage_pct to 0.03.
+    # NSE intraday. brokerage_pct: Upstox 0.1, Zerodha 0.03, a zero-brokerage API 0.
     brokerage_pct: float = 0.1
     brokerage_cap: float = 20
     stt_sell_pct: float = 0.025
@@ -151,6 +151,8 @@ class Config:
                 bool(self.invest_weights) and min(self.invest_weights.values()) > 0
                 and abs(sum(self.invest_weights.values()) - 1) < 1e-6,
             "invest_band must be between 0.01 and 0.5": 0.01 <= self.invest_band <= 0.5,
+            "brokerage_pct and brokerage_cap must not be negative":
+                self.brokerage_pct >= 0 and self.brokerage_cap >= 0,
             "ai must be auto or off": self.ai in ("auto", "off"),
             "strategy must be ai, vwap or breakout": self.strategy in ("ai", "vwap", "breakout"),
             "ai_order_value must be positive and ai_stop_pct between 0 and 5":
@@ -1591,19 +1593,22 @@ def weekly_report(cfg, mode: str, today: date) -> str:
     if f.exists():
         with f.open() as fh:
             rows = list(csv.DictReader(fh))
-    free = replace(cfg, brokerage_pct=0.0)
+    # the main result uses the costs in config.json; the other shows the alternative
+    other, label = ((replace(cfg, brokerage_pct=0.1), "with Upstox brokerage")
+                    if cfg.brokerage_pct == 0 else
+                    (replace(cfg, brokerage_pct=0.0), "with zero brokerage"))
     monday = today - timedelta(days=today.weekday())
 
     def total(rs, name):
         if not rs:
             return f"{name}: no trades"
         net, fees = sum(float(r["net"]) for r in rs), sum(float(r["charges"]) for r in rs)
-        zero = sum(charges(free, r["side"], int(r["qty"]), float(r["entry"]))
-                   + charges(free, opposite(r["side"]), int(r["qty"]), float(r["exit"])) for r in rs)
+        zero = sum(charges(other, r["side"], int(r["qty"]), float(r["entry"]))
+                   + charges(other, opposite(r["side"]), int(r["qty"]), float(r["exit"])) for r in rs)
         rupees = lambda v: f"{'+' if v >= 0 else '-'}\u20b9{abs(v):,.0f}"
         won = sum(float(r["net"]) > 0 for r in rs)
         return (f"{name}: {len(rs)} trades, {won} won\n  Before fees {rupees(net + fees)}, "
-                f"fees \u20b9{fees:,.0f}\n  Result {rupees(net)}  (with zero brokerage "
+                f"fees \u20b9{fees:,.0f}\n  Result {rupees(net)}  ({label} "
                 f"{rupees(net + fees - zero)})")
     week = [r for r in rows if monday <= date.fromisoformat(r["date"]) <= today]
     return (f"[{mode}] Weekly report, {today:%d %b %Y}\n{total(week, 'This week')}\n"

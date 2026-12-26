@@ -348,7 +348,10 @@ class Weekly(unittest.TestCase):
             with b.trades_file(d, "paper", cfg).open("w", newline="") as f:
                 f.write("date,time,symbol,side,qty,entry,exit,charges,net,reason\n"); [f.write(f"{x},15:00,X,BUY,80,500,500,{c},{n},square-off\n") for x, n, c in rows]
             t = b.weekly_report(cfg, "paper", date(2026, 1, 9))
-        s.assertIn("This week: 2 trades, 1 won\n  Before fees +\u20b9270, fees \u20b9170\n  Result +\u20b9100", t); s.assertIn("Since the start: 3 trades, 2 won", t); s.assertIn("3 of 50", t)
+        s.assertIn("This week: 2 trades, 1 won\n  Before fees +\u20b9270, fees \u20b9170\n  Result +\u20b9100", t); s.assertIn("Since the start: 3 trades, 2 won", t); s.assertIn("3 of 50", t); s.assertIn("with zero brokerage", t)
+        with mock.patch.object(b, "HERE", d): z = b.weekly_report(b.Config(strategy="ai", brokerage_pct=0), "paper", date(2026, 1, 9))
+        s.assertIn("with Upstox brokerage", z)
+        c = b.Config(brokerage_pct=0); s.assertAlmostEqual(b.charges(c, "BUY", 80, 500) + b.charges(c, "SELL", 80, 500), 14.2, 1)
 
 
 class AI(unittest.TestCase):

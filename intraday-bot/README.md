@@ -184,6 +184,9 @@ Every trading morning at 8:30 the bot sends a login link. Log in, copy the addre
 
 ## Charges
 
+`config.json` is set to **zero brokerage** (`"brokerage_pct": 0`), so paper results show what a zero-brokerage API would give. Taxes, exchange charges and slippage are still taken off. The weekly report also shows the result with Upstox brokerage. The bot cannot place orders at a zero-brokerage broker yet. **If you ever trade real money through Upstox, set `brokerage_pct` back to 0.1.**
+
+
 Upstox takes 0.1% or Rs 20 per order, whichever is lower. On small orders this is about three times Zerodha's 0.03%, and a full trade here is up to three orders. The backtest includes these charges. For Zerodha, set `"broker": "zerodha"` and `"brokerage_pct": 0.03`, and see `KITE_API_KEY` / `KITE_API_SECRET` in the code.
 
 ## Know this before going live
