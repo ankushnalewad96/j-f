@@ -78,6 +78,23 @@ A second pretend account beside the AI. Nothing in it is learned. At 10:00 it re
 
 March 2020 to June 2021 is left out. The stop and target were chosen on 2021-23. The idea of trading only the strongest third of days came after many other ideas had been tried on 2021-26, and the 33 shares are today's large companies, so expect less than this. 2022 and 2025 lost money. Turn it off with `"direct": false`.
 
+## Nifty CE/PE by AI, paper only
+
+One lot (65). Every half hour from 10:00 to 13:30 an AI reads 52 Nifty indicators, how much Nifty has been moving and the days to expiry, and estimates what a CE and a PE would earn in the next half hour. It buys only if that beats the costs, holds while it still likes the trade, and otherwise sells or switches. Safety stop 20 points, everything closed at 15:00, contracts expiring the same day are skipped. It "buys" at the real asking price and "sells" at the real bid, with Rs 20 an order plus taxes. It stops after a Rs 20,000 fall. Messages are marked `[paper-options]`.
+
+**Not proven, and possibly wrong.** Real past option prices were not available, so it was trained and tested on prices calculated from Nifty's moves. On those, learning only from earlier years, January 2019 to October 2026 gave:
+
+| 1 lot, after costs | Result | Worst fall |
+|---|---|---|
+| AI every half hour, 20-point safety stop | +1,00,963 | -44,061 |
+| Same, no stop | +72,318 | -59,627 |
+| Same, no stop, prices 1 point worse on each side | -3,787 | -84,853 |
+| Same, no stop, options 20% more volatile | +16,698 | -35,782 |
+| Another kind of AI | -16,250 | -35,468 |
+| Fixed 10-point stop, 20-point target, direct statistics | -21,670 | -43,606 |
+
+The paper test on real quotes is the first real evidence. Turn it off with `"options_ai": false`.
+
 ## Default: the combined AI (`"ai"`), paper only
 
 - At eight times a day, 10:00 to 13:30, it reads 61 indicators for 33 large stocks: classic ones (RSI, MACD, Bollinger, ADX, Ichimoku, VWAP) and mathematical ones (volatility, entropy, Markov probabilities, Kalman filter, wavelets, Fourier, mean reversion, principal components).

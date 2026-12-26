@@ -1,4 +1,5 @@
 """Run: python -m unittest test_bot    (uses a fake broker, needs no account)"""
+import math
 import gzip, io, json, logging, os, tempfile, time, unittest
 import urllib.error, urllib.parse
 from unittest import mock
@@ -490,6 +491,59 @@ class StrongStocks(unittest.TestCase):
         s.assertEqual((m.s["held"], m.s["month"]), ({}, "")); s.a.down = False
         import momentum
         with mock.patch.object(momentum.Momentum, "live", lambda *a: {}): s.assertFalse(m.run(s.a, s.TODAY))
+
+
+@unittest.skipUnless(HAVE, "needs numpy and pandas")
+class Options(unittest.TestCase):
+    """A fake market: Nifty moves on a fixed path and a CE or PE is worth 100 plus half the move."""
+    DAY = date(2026, 1, 7)      # a Wednesday
+    def setUp(s):
+        import options_ai
+        s.O, s.said, s.dir = options_ai, [], Path(tempfile.mkdtemp()); s.o = s.new(); s.spot, s.now, s.wide, s.expires, s.late = 26000.0, None, 0.5, date(2026, 1, 13), False
+        s.guess = {}; s.asked = []
+    def new(s): return s.O.OptionsAI(s.dir, b.HERE / "options_model.json", s.said.append, b.IST)
+    def at(s, h, m, sec=8): s.now = datetime.combine(s.DAY, b.dtime(h, m, sec)); return s.now
+    def historical_data(s, key, a, z, i):
+        out, d = [], a.date()
+        while d <= z.date():
+            if d.weekday() < 5:
+                p = 26000 + 40 * math.sin(d.toordinal())
+                for n in range(75):
+                    t = datetime.combine(d, b.OPEN) + timedelta(minutes=5 * n)
+                    if d == s.DAY and t + timedelta(minutes=10 * s.late) > s.now: break
+                    q = p + 30 * math.sin(n / 7); out.append(dict(date=t.replace(tzinfo=b.IST), open=p, high=max(p, q) + 3, low=min(p, q) - 3, close=q)); p = q
+            d += timedelta(days=1)
+        return out
+    def option_chain(s, key, which):
+        s.asked.append(which); ex = s.expires if which != "next_week" else s.expires + timedelta(days=7)
+        def leg(k, side):
+            v = max(100 + (1 if side == "CE" else -1) * (s.spot - 26000) / 2 + (26000 - k) / 2 * (1 if side == "CE" else -1), 1)
+            return dict(instrument_key=f"{k}{side}", market_data=dict(ltp=v, ask_price=v + s.wide / 2, bid_price=v - s.wide / 2))
+        return [dict(expiry=str(ex), strike_price=float(k), underlying_spot_price=s.spot, call_options=leg(k, "CE"), put_options=leg(k, "PE")) for k in range(25800, 26250, 50)]
+    def go(s, ce, pe): s.o.estimate = lambda x: (ce, pe); return s.o.decide(s, s.now)
+    def rows(s):
+        import csv
+        with s.o.trades.open() as f: return list(csv.DictReader(f))
+    def test_costs(s): s.assertAlmostEqual(s.O.option_charges(150, 160), 71.44, 1)
+    def test_buys_keeps_switches_and_sells(s):
+        s.at(10, 0); s.assertTrue(s.go(50, 71)); s.assertIsNone(s.o.pos)
+        s.at(10, 30); s.go(200, 10); s.assertEqual((s.o.pos["name"], s.o.pos["entry"]), ("NIFTY 26000 CE", 100.25)); s.assertTrue(s.o.decide(s, s.now)); s.assertEqual(len(s.o.done), 2)
+        s.spot = 26040; s.at(11, 0); s.go(5, 60); s.assertEqual(s.o.pos["side"], "CE")
+        s.at(11, 30); s.go(5, 90); r = s.rows()[0]; s.assertEqual((r["reason"], float(r["exit"])), ("the AI switched", 119.75)); s.assertAlmostEqual(float(r["net"]), 19.5 * 65 - s.O.option_charges(100.25, 119.75), 1)
+        s.assertEqual(s.o.pos["name"], "NIFTY 26050 PE"); s.at(12, 0); s.go(-5, -1); s.assertIsNone(s.o.pos); s.assertEqual(s.rows()[1]["reason"], "the AI no longer likes it")
+        s.assertIn("2 trades", s.o.status()); s.assertIn("sold 119.75", s.o.status())
+    def test_safety_stop_and_close(s):
+        s.at(10, 0); s.go(200, 0); s.spot = 25962; s.at(10, 5); s.o.watch(s, s.now); s.assertTrue(s.o.pos); s.spot = 25950; s.o.watch(s, s.now); s.assertIsNone(s.o.pos); s.assertEqual(s.rows()[0]["reason"], "safety stop")
+        s.at(13, 30); s.go(0, 200); s.at(14, 59); s.o.watch(s, s.now); s.assertTrue(s.o.pos); s.at(15, 0); s.o.watch(s, s.now); s.assertEqual(s.rows()[1]["reason"], "15:00")
+    def test_manual_stop_and_restart(s):
+        s.at(10, 0); s.go(200, 0); s.o = s.new(); s.assertEqual(s.o.pos["side"], "CE"); s.o.watch(s, s.now, stopped=True); s.assertEqual(s.rows()[0]["reason"], "manual stop"); s.assertIsNone(s.new().pos)
+        s.at(10, 30); s.go(200, 0); s.o.watch(s, s.now + timedelta(days=1)); s.assertIn("was off", s.rows()[1]["reason"])
+    def test_waits_for_candle(s): s.late = True; s.at(10, 0); s.assertFalse(s.go(200, 0)); s.assertIsNone(s.o.pos); s.late = False; s.assertTrue(s.go(200, 0)); s.assertTrue(s.o.pos)
+    def test_skips_expiry_day_and_wide_prices(s):
+        s.expires = s.DAY; s.at(10, 0); s.go(200, 0); s.assertEqual(s.o.pos["expiry"], "2026-01-14"); s.o.watch(s, s.now, stopped=True); s.wide = 9; s.at(10, 30); s.go(200, 0); s.assertIsNone(s.o.pos)
+    def test_capital_protection(s):
+        s.o.trades.write_text("date,time,symbol,side,qty,entry,exit,charges,net,reason\n2026-01-06,15:00:00,NIFTY 1 CE,BUY,65,400,90,70,-20100,x\n"); s.at(10, 0); s.go(200, 0); s.assertIsNone(s.o.pos); s.assertIn("takes no more trades", s.o.status())
+    def test_real_model_runs(s): s.at(10, 0); s.assertTrue(s.o.decide(s, s.now)); s.assertGreaterEqual(len(s.o.days), 30)
 
 
 class Weekly(unittest.TestCase):

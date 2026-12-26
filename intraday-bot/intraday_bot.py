@@ -90,6 +90,9 @@ class Config:
     direct: bool = True               # fixed statistics beside the AI, paper only, see direct.py
     direct_stop_pct: float = 1.5
     direct_target_pct: float = 10.0
+    options_ai: bool = True           # Nifty CE/PE on paper, see options_ai.py
+    options_stop_points: float = 20
+    options_max_fall: float = 20000
     momentum: bool = True
     momentum_budget: float = 100000
     momentum_small: bool = True
@@ -169,6 +172,8 @@ class Config:
             "direct_stop_pct must be between 0 and 5": 0 < self.direct_stop_pct <= 5,
             "direct_target_pct must be 0 (off) or at least 1":
                 self.direct_target_pct == 0 or self.direct_target_pct >= 1,
+            "options_stop_points and options_max_fall must be positive":
+                self.options_stop_points > 0 and self.options_max_fall > 0,
             "ai_max_fall must be positive": self.ai_max_fall > 0,
             "ai_target_pct must be 0 (off) or at least 1":
                 self.ai_target_pct == 0 or self.ai_target_pct >= 1,
@@ -1367,7 +1372,7 @@ def rules_id(cfg) -> str:
     """The model only fits the trading rules it was trained with."""
     skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
             "max_trades_per_day", "max_daily_loss_pct", "invest_budget", "invest_weights",
-            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "ai_max_fall", "direct", "direct_stop_pct", "direct_target_pct", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
+            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "ai_max_fall", "direct", "direct_stop_pct", "direct_target_pct", "options_ai", "options_stop_points", "options_max_fall", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
     return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
 
 
@@ -1731,10 +1736,46 @@ def strong_stocks(cfg) -> list:
             for kind, on in (("big", cfg.momentum), ("small", cfg.momentum_small)) if on]
 
 
+def options_plan(cfg):
+    from options_ai import OptionsAI
+    return OptionsAI(HERE, HERE / "options_model.json", notify, IST,
+                     cfg.options_stop_points, cfg.options_max_fall)
+
+
+def options_loop(cfg):
+    """Nifty CE/PE on paper, in its own thread. A failure here never touches the other strategies."""
+    plan = api = None
+    warned = None
+    while True:
+        now, wait = now_ist(), 20
+        try:
+            stopped = STOP_FILE.exists()
+            if now.weekday() < 5 and dtime(9, 50) <= now.time() < dtime(15, 15):
+                plan = plan or options_plan(cfg)
+                api = api or broker_client(cfg, trading=False)
+                wait = 5 if plan.pos else 10
+                if plan.pos:
+                    plan.watch(api, now, stopped)
+                if not stopped and plan.due(now) is not None and not plan.decide(api, now):
+                    wait = 5
+        except (Exception, SystemExit) as e:
+            api, wait = None, 15
+            log.warning("options AI: %s", e)
+            if warned != now.date():
+                warned = now.date()
+                notify(f"[paper-options] Problem today: {e}. Trying again.", logging.WARNING)
+        time.sleep(wait)
+
+
 def full_report(cfg, mode: str, today: date) -> str:
     text = weekly_report(cfg, mode, today)
     if cfg.direct and cfg.strategy == "ai" and mode == "paper":
         text += "\n\n" + weekly_report(cfg, DIRECT, today)
+    if cfg.options_ai and cfg.broker == "upstox" and mode == "paper":
+        try:
+            text += "\n\n" + options_plan(cfg).status()
+        except Exception as e:
+            text += f"\n\nOptions AI: {e}."
     try:
         plans = strong_stocks(cfg)
         api = broker_client(cfg, trading=False) if plans else None
@@ -2006,6 +2047,8 @@ def cmd_serve(cfg, args):
     if strategy not in ("invest", "intraday"):
         raise SystemExit("BOT_STRATEGY must be invest or intraday.")
     notify(f"Server started: {strategy} strategy, {mode} mode.")
+    if cfg.options_ai and cfg.broker == "upstox" and mode == "paper" and strategy == "intraday":
+        threading.Thread(target=options_loop, args=(cfg,), daemon=True).start()
     if strong_stocks(cfg):
         threading.Thread(target=momentum_loop, args=(cfg,), daemon=True).start()
     if strategy == "invest":
