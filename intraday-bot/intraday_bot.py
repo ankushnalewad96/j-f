@@ -93,6 +93,7 @@ class Config:
     options_ai: bool = True           # Nifty CE/PE on paper, see options_ai.py
     options_stop_points: float = 20
     options_max_fall: float = 20000
+    options_brokerage: float = 0      # rupees an order: Kotak Neo API 0, Upstox 20
     momentum: bool = True
     momentum_budget: float = 100000
     momentum_small: bool = True
@@ -172,6 +173,7 @@ class Config:
             "direct_stop_pct must be between 0 and 5": 0 < self.direct_stop_pct <= 5,
             "direct_target_pct must be 0 (off) or at least 1":
                 self.direct_target_pct == 0 or self.direct_target_pct >= 1,
+            "options_brokerage must not be negative": self.options_brokerage >= 0,
             "options_stop_points and options_max_fall must be positive":
                 self.options_stop_points > 0 and self.options_max_fall > 0,
             "ai_max_fall must be positive": self.ai_max_fall > 0,
@@ -1372,7 +1374,7 @@ def rules_id(cfg) -> str:
     """The model only fits the trading rules it was trained with."""
     skip = {"symbols", "learn_symbols", "learn_days", "ai", "max_open_positions",
             "max_trades_per_day", "max_daily_loss_pct", "invest_budget", "invest_weights",
-            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "ai_max_fall", "direct", "direct_stop_pct", "direct_target_pct", "options_ai", "options_stop_points", "options_max_fall", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
+            "momentum", "momentum_budget", "momentum_small", "ai_target_pct", "ai_max_fall", "direct", "direct_stop_pct", "direct_target_pct", "options_ai", "options_stop_points", "options_max_fall", "options_brokerage", "invest_band", "entry_timeout_s", "stale_data_s", "broker"}
     return json.dumps({k: v for k, v in asdict(cfg).items() if k not in skip}, sort_keys=True)
 
 
@@ -1739,7 +1741,7 @@ def strong_stocks(cfg) -> list:
 def options_plan(cfg):
     from options_ai import OptionsAI
     return OptionsAI(HERE, HERE / "options_model.json", notify, IST,
-                     cfg.options_stop_points, cfg.options_max_fall)
+                     cfg.options_stop_points, cfg.options_max_fall, cfg.options_brokerage)
 
 
 def options_loop(cfg):

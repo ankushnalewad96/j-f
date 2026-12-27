@@ -25,13 +25,13 @@ COLUMNS = ["date", "time", "symbol", "side", "qty", "entry", "exit", "charges", 
 
 
 def option_charges(buy: float, sell: float, qty=LOT, order=20.0) -> float:
-    """Two orders of Rs 20, tax on the sale, exchange fee, GST and stamp duty."""
+    """Brokerage on two orders, tax on the sale, exchange fee, GST and stamp duty."""
     exchange = (buy + sell) * qty * 0.00035
     return 2 * order + sell * qty * 0.0015 + exchange + (2 * order + exchange) * 0.18 + buy * qty * 0.00003
 
 
 class OptionsAI:
-    def __init__(self, folder: Path, model: Path, say, ist, stop_points=20.0, max_fall=20000.0):
+    def __init__(self, folder: Path, model: Path, say, ist, stop_points=20.0, max_fall=20000.0, order=0.0):
         try:
             import numpy as np
             import pandas  # noqa: F401
@@ -40,7 +40,7 @@ class OptionsAI:
         import features5
         self.np, self.f5, self.say, self.ist = np, features5, say, ist
         self.m = json.loads(Path(model).read_text())
-        self.stop_points, self.max_fall = stop_points, max_fall
+        self.stop_points, self.max_fall, self.order = stop_points, max_fall, order
         self.state = Path(folder) / "state_paper-options.json"
         self.trades = Path(folder) / "trades_paper-options.csv"
         self.days, self.day, self.done = [], None, set()
@@ -162,7 +162,7 @@ class OptionsAI:
 
     def sell(self, price: float, now: datetime, reason: str):
         p, price = self.pos, max(price, 0.05)
-        fees = option_charges(p["entry"], price)
+        fees = option_charges(p["entry"], price, order=self.order)
         net = (price - p["entry"]) * LOT - fees
         fresh = not self.trades.exists()
         with self.trades.open("a", newline="") as fh:
@@ -238,7 +238,9 @@ class OptionsAI:
         n, money, fall = self.total()
         sign = lambda v: f"{'+' if v >= 0 else '-'}\u20b9{abs(v):,.0f}"
         out = [f"[paper-options] Nifty CE/PE by AI, 1 lot of {LOT}",
-               f"  {n} trades, result {sign(money)} after costs, biggest fall \u20b9{fall:,.0f}"]
+               f"  {n} trades, result {sign(money)} after costs, biggest fall \u20b9{fall:,.0f}",
+               f"  Counted with \u20b9{self.order:.0f} brokerage an order"
+               + ("" if self.order else f" (Kotak Neo API). At \u20b920 it would be {sign(money - 47.2 * n)}")]
         if self.trades.exists():
             with self.trades.open() as fh:
                 for r in list(csv.DictReader(fh))[-10:]:

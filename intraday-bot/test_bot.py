@@ -524,12 +524,12 @@ class Options(unittest.TestCase):
     def rows(s):
         import csv
         with s.o.trades.open() as f: return list(csv.DictReader(f))
-    def test_costs(s): s.assertAlmostEqual(s.O.option_charges(150, 160), 71.44, 1)
+    def test_costs(s): s.assertAlmostEqual(s.O.option_charges(150, 160), 71.44, 1); s.assertAlmostEqual(s.O.option_charges(150, 160, order=0), 24.24, 1); s.assertEqual(s.o.order, 0)
     def test_buys_keeps_switches_and_sells(s):
         s.at(10, 0); s.assertTrue(s.go(50, 71)); s.assertIsNone(s.o.pos)
         s.at(10, 30); s.go(200, 10); s.assertEqual((s.o.pos["name"], s.o.pos["entry"]), ("NIFTY 26000 CE", 100.25)); s.assertTrue(s.o.decide(s, s.now)); s.assertEqual(len(s.o.done), 2)
         s.spot = 26040; s.at(11, 0); s.go(5, 60); s.assertEqual(s.o.pos["side"], "CE")
-        s.at(11, 30); s.go(5, 90); r = s.rows()[0]; s.assertEqual((r["reason"], float(r["exit"])), ("the AI switched", 119.75)); s.assertAlmostEqual(float(r["net"]), 19.5 * 65 - s.O.option_charges(100.25, 119.75), 1)
+        s.at(11, 30); s.go(5, 90); r = s.rows()[0]; s.assertEqual((r["reason"], float(r["exit"])), ("the AI switched", 119.75)); s.assertAlmostEqual(float(r["net"]), 19.5 * 65 - s.O.option_charges(100.25, 119.75, order=0), 1)
         s.assertEqual(s.o.pos["name"], "NIFTY 26050 PE"); s.at(12, 0); s.go(-5, -1); s.assertIsNone(s.o.pos); s.assertEqual(s.rows()[1]["reason"], "the AI no longer likes it")
         s.assertIn("2 trades", s.o.status()); s.assertIn("sold 119.75", s.o.status())
     def test_safety_stop_and_close(s):

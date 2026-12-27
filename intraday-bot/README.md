@@ -80,7 +80,7 @@ March 2020 to June 2021 is left out. The stop and target were chosen on 2021-23.
 
 ## Nifty CE/PE by AI, paper only
 
-One lot (65). Every half hour from 10:00 to 13:30 an AI reads 52 Nifty indicators, how much Nifty has been moving and the days to expiry, and estimates what a CE and a PE would earn in the next half hour. It buys only if that beats the costs, holds while it still likes the trade, and otherwise sells or switches. Safety stop 20 points, everything closed at 15:00, contracts expiring the same day are skipped. It "buys" at the real asking price and "sells" at the real bid, with Rs 20 an order plus taxes. It stops after a Rs 20,000 fall. Messages are marked `[paper-options]`.
+One lot (65). Every half hour from 10:00 to 13:30 an AI reads 52 Nifty indicators, how much Nifty has been moving and the days to expiry, and estimates what a CE and a PE would earn in the next half hour. It buys only if that beats the costs, holds while it still likes the trade, and otherwise sells or switches. Safety stop 20 points, everything closed at 15:00, contracts expiring the same day are skipped. It "buys" at the real asking price and "sells" at the real bid, with taxes and Rs 0 brokerage, the published rate for orders through the Kotak Neo API (`options_brokerage`; the report also shows the result at Rs 20). The table below was made with Rs 20. It stops after a Rs 20,000 fall. Messages are marked `[paper-options]`.
 
 **Not proven, and possibly wrong.** Real past option prices were not available, so it was trained and tested on prices calculated from Nifty's moves. On those, learning only from earlier years, January 2019 to October 2026 gave:
 

@@ -42,6 +42,7 @@
   "options_ai": true,
   "options_stop_points": 20,
   "options_max_fall": 20000,
+  "options_brokerage": 0,
   "direct": true,
   "direct_stop_pct": 1.5,
   "direct_target_pct": 10.0,
