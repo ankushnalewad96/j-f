@@ -1920,10 +1920,30 @@ def load_env(path: Path):
 
 
 def keep_awake():
-    """Ask Windows not to sleep while the bot runs. Closing the lid still can."""
+    """Ask Windows to stay on, screen included: many laptops sleep once the screen is off.
+    Closing the lid or pressing the power button still puts it to sleep."""
     if os.name == "nt":
         import ctypes
-        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002)
+
+
+def slept(before: datetime, now: datetime) -> str:
+    """A message when the clock jumped during market hours, or an empty text."""
+    if now - before < timedelta(minutes=2) or now.weekday() > 4 \
+            or before.date() == now.date() and (before.time() > dtime(15, 30) or now.time() < dtime(9, 0)):
+        return ""
+    return (f"The computer was asleep from {before:%H:%M} to {now:%H:%M}. Nothing was checked in that time, "
+            "stop-losses included. Keep it plugged in with the lid open.")
+
+
+def watch_sleep():
+    last = now_ist()
+    while True:
+        time.sleep(20)
+        now = now_ist()
+        if text := slept(last, now):
+            notify(text, logging.WARNING)
+        last = now
 
 
 # ───────────────────────────── Nifty + gold ─────────────────────────────
@@ -2046,6 +2066,7 @@ def cmd_serve(cfg, args):
     mode = os.getenv("BOT_MODE", "paper").strip()
     if mode not in ("paper", "live"):
         raise SystemExit("BOT_MODE must be paper or live.")
+    threading.Thread(target=watch_sleep, daemon=True).start()
     phone = Phone(cfg, mode)
     if phone.on:
         threading.Thread(target=phone.run, daemon=True).start()
@@ -2074,7 +2095,13 @@ def cmd_serve(cfg, args):
                 and now.time() >= dtime(15, 20) and reported != today:
             reported = today
             try:
-                notify(full_report(cfg, mode, today))
+                text = full_report(cfg, mode, today)
+                for _ in range(6):          # the network needs a moment after waking up
+                    if "not available right now" not in text:
+                        break
+                    time.sleep(20)
+                    text = full_report(cfg, mode, today)
+                notify(text)
             except Exception as e:
                 log.warning("weekly report failed: %s", e)
         if cfg.strategy != "ai" and cfg.ai == "auto" and studied != today and (now.weekday() > 4 or now.time() >= dtime(16, 0)) \

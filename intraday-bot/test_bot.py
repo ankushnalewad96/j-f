@@ -551,6 +551,12 @@ class Options(unittest.TestCase):
         s.at(10, 0); s.go(200, 0); s.o = s.new(); s.assertEqual(s.o.pos["side"], "CE"); s.o.watch(s, s.now, stopped=True); s.assertEqual(s.rows()[0]["reason"], "manual stop"); s.assertIsNone(s.new().pos)
         s.at(10, 30); s.go(200, 0); s.o.watch(s, s.now + timedelta(days=1)); s.assertIn("was off", s.rows()[1]["reason"])
     def test_waits_for_candle(s): s.late = True; s.at(10, 0); s.assertFalse(s.go(200, 0)); s.assertIsNone(s.o.pos); s.late = False; s.assertTrue(s.go(200, 0)); s.assertTrue(s.o.pos)
+    def test_month_end_week(s):
+        f = s.option_chain; s.option_chain = lambda k, w: [] if w == "current_week" else [dict(r, expiry="2026-01-20") for r in f(k, w)] if w == "next_week" else f(k, w)
+        self_rows = s.o.chain(s, s.DAY); s.assertEqual(self_rows[0]["expiry"], "2026-01-13")
+    def test_sleep_message(s):
+        t = lambda h, m, d=7: datetime(2026, 1, d, h, m)
+        s.assertIn("asleep from 13:20 to 14:10", b.slept(t(13, 20), t(14, 10))); s.assertEqual((b.slept(t(13, 20), t(13, 21)), b.slept(t(16, 0), t(18, 0)), b.slept(t(12, 0, 10), t(18, 0, 10))), ("", "", ""))
     def test_skips_expiry_day_and_wide_prices(s):
         s.expires = s.DAY; s.at(10, 0); s.go(200, 0); s.assertEqual(s.o.pos["expiry"], "2026-01-14"); s.o.watch(s, s.now, stopped=True); s.wide = 9; s.at(10, 30); s.go(200, 0); s.assertIsNone(s.o.pos)
     def test_capital_protection(s):

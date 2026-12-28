@@ -113,10 +113,16 @@ class OptionsAI:
 
     def chain(self, api, today: date):
         """The nearest weekly contracts that do not expire today."""
-        for which in ("current_week", "next_week"):
+        # In the last week of a month "current_week" can come back empty: ask for the month as well.
+        found = []
+        for which in ("current_week", "current_month", "next_week"):
             rows = api.option_chain(NIFTY, which)
             if rows and date.fromisoformat(str(rows[0]["expiry"])[:10]) > today:
-                return rows
+                found.append(rows)
+                if which == "current_week":
+                    break
+        if found:
+            return min(found, key=lambda rows: str(rows[0]["expiry"]))
         raise RuntimeError("no Nifty option prices")
 
     @staticmethod

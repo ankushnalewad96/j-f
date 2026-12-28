@@ -80,7 +80,8 @@ class Collector:
         self.saved[kind] += 1
 
     def options(self):
-        data = self.api.option_chain(INDICES[0], "current_week")
+        data = self.api.option_chain(INDICES[0], "current_week") or \
+            self.api.option_chain(INDICES[0], "current_month")
         if data:
             self._market("options", data)
 
