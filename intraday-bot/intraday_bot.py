@@ -1824,7 +1824,10 @@ class Phone:
 
     def __init__(self, cfg, mode):
         self.cfg, self.mode, self.offset, self.strategy = cfg, mode, 0, "intraday"
-        self.token, self.chat = env("TELEGRAM_TOKEN"), env("TELEGRAM_CHAT_ID")
+        self.token, self.chat = (os.getenv(k, "").strip() for k in ("TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID"))
+        self.on = bool(self.token and self.chat)
+        if not self.on and mode == "live":
+            raise SystemExit("Real money needs Telegram, so you can stop the bot from your phone.")
 
     def call(self, method, **kw):
         with urllib.request.urlopen(f"https://api.telegram.org/bot{self.token}/{method}",
@@ -2044,7 +2047,12 @@ def cmd_serve(cfg, args):
     if mode not in ("paper", "live"):
         raise SystemExit("BOT_MODE must be paper or live.")
     phone = Phone(cfg, mode)
-    threading.Thread(target=phone.run, daemon=True).start()
+    if phone.on:
+        threading.Thread(target=phone.run, daemon=True).start()
+    else:
+        print("Telegram is not set up. Messages appear in this window and in bot.log.")
+        if cfg.broker == "upstox" and not os.getenv("UPSTOX_ANALYTICS_TOKEN", "").strip():
+            raise SystemExit("UPSTOX_ANALYTICS_TOKEN is empty in bot.env. The bot needs it for live prices.")
     strategy = os.getenv("BOT_STRATEGY", "intraday").strip()
     if strategy not in ("invest", "intraday"):
         raise SystemExit("BOT_STRATEGY must be invest or intraday.")
@@ -2062,7 +2070,8 @@ def cmd_serve(cfg, args):
     while True:
         now = now_ist()
         today = now.date()
-        if now.weekday() == 4 and now.time() >= dtime(15, 20) and reported != today:
+        if (now.weekday() == 4 or not phone.on and now.weekday() < 5) \
+                and now.time() >= dtime(15, 20) and reported != today:
             reported = today
             try:
                 notify(full_report(cfg, mode, today))

@@ -214,6 +214,12 @@ class Telegram(unittest.TestCase):
             s.sent.append((m, k))
             return [dict(update_id=1, message=dict(message_id=9, chat=dict(id=chat), text=text, date=time.time() - age))] if m == "getUpdates" else {}
         s.p.call = call; s.p.poll()
+    def test_works_without_telegram(s):
+        with mock.patch.dict(os.environ, TELEGRAM_TOKEN="", TELEGRAM_CHAT_ID=""):
+            s.assertFalse(b.Phone(s.cfg, "paper").on)
+            with s.assertRaisesRegex(SystemExit, "Real money"): b.Phone(s.cfg, "live")
+            with mock.patch.dict(os.environ, UPSTOX_ANALYTICS_TOKEN="", BOT_MODE="paper"), mock.patch("builtins.print"), s.assertRaisesRegex(SystemExit, "ANALYTICS"): b.cmd_serve(s.cfg, None)
+        s.assertTrue(s.p.on)
     def test_stranger_ignored(s): s.feed(7, "/stop"); s.assertFalse(b.STOP_FILE.exists()); s.assertEqual(len(s.sent), 1)
     def test_stop_start(s):
         s.feed(42, "/stop", age=9999); s.assertTrue(b.STOP_FILE.exists())
