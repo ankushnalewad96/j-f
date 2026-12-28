@@ -486,6 +486,12 @@ class StrongStocks(unittest.TestCase):
     def test_switches(s):
         k = lambda **q: [x.name for x in b.strong_stocks(b.Config(**q))]
         s.assertEqual(k(), ["Strong stocks", "Small strong stocks"]); s.assertEqual(k(momentum=False), ["Small strong stocks"]); s.assertEqual(k(momentum=False, momentum_small=False), [])
+    def test_profit_screen(s):
+        import profit
+        m = s.new(s.dir); s.go(m, s.a, s.TODAY); x = next(iter(m.s["held"])); m.s["held"][x]["entry"] = 1.0
+        (s.dir / "trades_paper-options.csv").write_text("date,time,symbol,side,qty,entry,exit,charges,net,reason\n2026-01-05,11:00:00,NIFTY 1 CE,BUY,65,100,120,24,1276,15:00\n")
+        with mock.patch.object(b, "HERE", s.dir), mock.patch.object(b, "strong_stocks", lambda c: [m]): t = profit.report(b.Config(strategy="ai"), s.a, datetime(2026, 1, 5, 12))
+        s.assertIn(x, t); s.assertIn("TOTAL after costs", t); s.assertIn("today +\u20b91,276 in 1 closed", t); s.assertIn("100.00 -> 120.00", t); s.assertIn("Intraday AI: today +\u20b90 in 0", t)
     def test_next_month_keeps_winners(s): m = s.new(s.dir); s.go(m, s.a, s.TODAY); h = set(m.s["held"]); s.go(m, s.a, date(2026, 2, 2)); s.assertEqual(set(m.s["held"]), h); s.assertIn("No changes", s.said[-1])
     def test_sells_dropout(s):
         m = s.new(s.dir); s.go(m, s.a, s.TODAY); h = m.s["held"]; x = next(iter(h)); h["S005"] = h.pop(x); h["S005"].update(ref_close=s.a.price("S005", date(2026, 1, 2)), ref_day="2026-01-02"); s.go(m, s.a, date(2026, 2, 2)); s.assertNotIn("S005", m.s["held"]); s.assertEqual(len(m.s["held"]), 10)
